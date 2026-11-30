@@ -39,7 +39,6 @@ def _clean_path_basename(path_or_name: str) -> str:
 
 
 def normalize_texture_dirs(texture_dir_or_dirs):
-    """兼容 str / ;分隔多路径 / list，并自动补全 .blend 周围及已引用贴图所在目录"""
     if isinstance(texture_dir_or_dirs, (list, tuple, set)):
         raw_list = [str(x).strip() for x in texture_dir_or_dirs if x and str(x).strip()]
     elif texture_dir_or_dirs:
@@ -103,7 +102,6 @@ def normalize_texture_dirs(texture_dir_or_dirs):
 
 
 def build_texture_index(texture_dirs):
-    """跨多个贴图目录建立文件名与词干索引（先入为主，跳过 spa/toon/vrm_temp_baked）"""
     if isinstance(texture_dirs, str):
         texture_dirs = [texture_dirs]
 
@@ -229,6 +227,7 @@ def find_emissive_counterpart(disk_path, texture_dirs, tex_index=None):
                 f"{stem}_EMI",
                 f"{stem}_Glow",
                 f"{stem}_发光",
+                f"{stem}_發光",
             ]
         )
 
@@ -261,10 +260,10 @@ def get_alpha_policy(role: str, mat_name: str = "", img_name: str = "") -> str:
     return "opaque"
 
 
-def alpha_bleed_rgba(arr, passes=5):
-    """将半透明/不透明边界像素的颜色外扩到透明像素中，防止 LANCZOS 缩放和双线性采样产生纯黑毛边"""
+def alpha_bleed_rgba(arr, passes=5, valid_alpha_thresh=16.0):
+    """将有效像素颜色外扩到透明/半透明边界中，避免缩放与 mipmap 采样产生黑边"""
     alpha = arr[:, :, 3]
-    valid = alpha >= 16.0
+    valid = alpha >= valid_alpha_thresh
     if np.all(valid) or not np.any(valid):
         return arr
 
@@ -294,7 +293,7 @@ def alpha_bleed_rgba(arr, passes=5):
 
 
 def maybe_synthesize_black_bg_alpha(arr, role, is_plus=False):
-    """仅当贴图确实以大面积纯黑为背景（+叠层纯黑>=45%，fx_overlay>=25%）时才抠黑底，避免误伤只有阴影黑色的普通漫反射贴图"""
+    """仅当贴图以大面积纯黑为背景时才扣除黑底"""
     if role != "fx_overlay" and not is_plus:
         return arr
     alpha = arr[:, :, 3]
@@ -322,15 +321,19 @@ def detect_alpha_mode(rgba_arr, role, mat_or_img_name, is_plus=False):
     non_opaque = alpha < 250
     has_non_opaque = bool(np.any(non_opaque))
 
+    # 重点：红晕/腮红/表情/眼影贴片只要存在透明像素，必须走 BLEND
     if role == "fx_overlay":
         if has_non_opaque or transparent_ratio >= 0.01:
             return True, "BLEND"
         return False, "OPAQUE"
 
+    visible = alpha > 10
+    semi = (alpha > 10) & (alpha < 245)
+    # 仅在非全透明像素内统计半透明过渡占比，防止大面积空白底稀释渐变判断
+    semi_ratio = float(np.sum(semi)) / max(1, int(np.sum(visible)))
+
     if transparent_ratio >= 0.45 or (is_plus and transparent_ratio >= 0.05):
-        semi = (alpha > 10) & (alpha < 245)
-        semi_ratio = float(np.sum(semi)) / max(1, int(np.sum(non_opaque)))
-        return True, ("BLEND" if semi_ratio > 0.25 else "MASK")
+        return True, ("BLEND" if semi_ratio > 0.15 else "MASK")
 
     if is_plus:
         return False, "OPAQUE"
@@ -344,15 +347,13 @@ def detect_alpha_mode(rgba_arr, role, mat_or_img_name, is_plus=False):
     if not has_non_opaque:
         return False, "OPAQUE"
 
-    semi = (alpha > 10) & (alpha < 245)
-    semi_ratio = float(np.sum(semi)) / max(1, int(np.sum(non_opaque)))
-    if semi_ratio > 0.35 and role != "lash_brow":
+    if semi_ratio > 0.30 and role != "lash_brow":
         return True, "BLEND"
     return True, "MASK"
 
 
 def is_dead_spa_black_overlay(rgba_arr, role, combined_name, is_plus):
-    """检测仅用于 MMD .spa 发光的黑底/全透明叠层（如 肌1_s/体s2.png、裙_菱形s.png），防止往皮肤/裙子上贴黑块"""
+    """检测仅用于 MMD .spa 提亮的全透明/纯黑叠层，防止往衣服上贴死黑面片"""
     if role in ("lash_brow", "eye", "mouth_inner", "fx_overlay"):
         return False
     low = combined_name.lower()
@@ -384,13 +385,14 @@ def resize_if_needed(pil_img, max_size):
     scale = max_size / float(max(w, h))
     new_w = max(1, int(round(w * scale)))
     new_h = max(1, int(round(h * scale)))
-    return pil_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    # 使用 BICUBIC 替代 LANCZOS，彻底消除 UV 缝合线明暗突变处的振铃黑边
+    return pil_img.resize((new_w, new_h), Image.Resampling.BICUBIC)
 
 
-def run(texture_dir, max_tex_size=1024):
+def run(texture_dir, max_tex_size=2048):
     tex_dirs = normalize_texture_dirs(texture_dir)
     print(
-        f">>> [步骤 4] 优化 ZZZ TEX 贴图（搜索 {len(tex_dirs)} 个目录 | 全图上限 {max_tex_size}px + 不透明转JPEG）..."
+        f">>> [步骤 4] 优化贴图（搜索 {len(tex_dirs)} 个目录 | 全图上限 {max_tex_size}px + 不透明转JPEG）..."
     )
     if not tex_dirs:
         return
@@ -448,19 +450,34 @@ def run(texture_dir, max_tex_size=1024):
             after_trans_pct = float(np.mean(arr_raw[:, :, 3] < 20.0)) * 100.0
             dead_spa = is_dead_spa_black_overlay(arr_raw, role, combined_name, is_plus)
 
+            has_alpha, alpha_mode = detect_alpha_mode(
+                arr_raw, role, combined_name, is_plus=is_plus
+            )
+
+            # 核心：根据是否真具有 Alpha 通道，采用不同的外扩修复方案
             if np.any(arr_raw[:, :, 3] < 250):
-                arr_raw = alpha_bleed_rgba(arr_raw, passes=5)
+                if has_alpha:
+                    # 半透明贴图：柔和外扩 8 次，保护边缘轮廓
+                    arr_raw = alpha_bleed_rgba(
+                        arr_raw, passes=8, valid_alpha_thresh=16.0
+                    )
+                else:
+                    # 不透明贴图（如内衣/衣服/皮肤贴图）：仅从完全不透明有效像素外扩 24 次并重设 A=255，彻底消灭缝合黑边
+                    opaque_thresh = (
+                        235.0 if np.any(arr_raw[:, :, 3] >= 235.0) else 128.0
+                    )
+                    arr_raw = alpha_bleed_rgba(
+                        arr_raw, passes=24, valid_alpha_thresh=opaque_thresh
+                    )
+                    arr_raw[:, :, 3] = 255.0
                 pil_img = Image.fromarray(
                     np.clip(arr_raw, 0, 255).astype(np.uint8), mode="RGBA"
                 )
 
             pil_img = resize_if_needed(pil_img, max_tex_size)
             arr = np.array(pil_img, dtype=np.float32)
-            has_alpha, alpha_mode = detect_alpha_mode(
-                arr, role, combined_name, is_plus=is_plus
-            )
             if has_alpha:
-                arr = alpha_bleed_rgba(arr, passes=3)
+                arr = alpha_bleed_rgba(arr, passes=4, valid_alpha_thresh=16.0)
 
             short_hash = hashlib.md5(job_key.encode("utf-8")).hexdigest()[:6]
             raw_base = os.path.basename(disk_path) if disk_path else img_obj.name
@@ -479,7 +496,7 @@ def run(texture_dir, max_tex_size=1024):
                 Image.fromarray(
                     np.clip(arr[:, :, :3], 0, 255).astype(np.uint8), mode="RGB"
                 ).save(
-                    lit_path, format="JPEG", quality=90, subsampling=0, optimize=True
+                    lit_path, format="JPEG", quality=92, subsampling=0, optimize=True
                 )
 
             emi_fname = None

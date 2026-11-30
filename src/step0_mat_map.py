@@ -50,7 +50,7 @@ def _find_upstream_tex_image(node, depth=0):
 
 
 def extract_material_base_image(mat):
-    """准确提取 mmd_tools 或 Principled BSDF 中的 Base 贴图（避开 ZZZ/原神 的 spa/toon .bmp）"""
+    """准确提取 mmd_tools 或 Principled BSDF 中的 Base 贴图（避开 spa/sph/toon .bmp）"""
     if not mat or not mat.use_nodes or not mat.node_tree:
         return None
     nodes = mat.node_tree.nodes
@@ -95,12 +95,12 @@ def _has_token(text: str, pattern: str) -> bool:
 
 
 def classify_material_role(mat_name: str, img_name: str = "") -> str:
-    """结合材质名与贴图名，识别绝区零(ZZZ)/原神 MMD 中/英/日/拼音材质角色"""
+    """结合材质名与贴图名，识别 ZZZ / 星穹铁道 / 原神等 MMD 简/繁/日/英材质角色"""
     m = _clean_blender_suffix(mat_name)
     i = _clean_blender_suffix(img_name)
     s = f"{m} {i}"
 
-    # 1. 眼部高光 / 眼影 / 腮红(含照れ) / 表情贴片 / 玻璃 / 镜片 / 特效
+    # 1. 眼部高光 / 眼影 / 腮红红晕(含 颜赤/顔赤/顏赤/照れ) / 表情贴片 / 玻璃 / 镜片 / 特效
     if (
         any(
             kw in m
@@ -116,6 +116,7 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
                 "eye_light",
                 "emo",
                 "cheek",
+                "blush",
                 "照れ",
                 "tere",
                 "heng",
@@ -123,6 +124,7 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
                 "glass",
                 "lens",
                 "镜片",
+                "鏡片",
                 "玻璃",
                 "yeti",
                 "liquid",
@@ -134,15 +136,27 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
                 "光环",
                 "halo",
                 "腮红",
+                "腮紅",
                 "红晕",
+                "紅暈",
                 "脸红",
+                "臉紅",
+                "颜赤",
+                "顔赤",
+                "顏赤",
+                "赤面",
+                "颜+",
+                "顔+",
+                "顏+",
                 "高光",
                 "gaoguang",
                 "saihong",
                 "泪",
+                "淚",
                 "yanlei",
                 "sticker",
                 "贴纸",
+                "貼紙",
                 "decal",
                 "半透",
             )
@@ -154,10 +168,14 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
                 "eyelight",
                 "eyeshadow",
                 "cheek",
+                "blush",
                 "照れ",
                 "tere",
                 "sticker",
                 "decal",
+                "颜赤",
+                "顔赤",
+                "顏赤",
             )
         )
         or _has_token(m, r"hi\d*")
@@ -166,6 +184,7 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
             and "hair" not in i
             and "bangs" not in i
             and "发" not in i
+            and "髮" not in i
         )
     ):
         return "fx_overlay"
@@ -182,12 +201,15 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
             "kuchisen",
             "二重",
             "双眼皮",
+            "雙眼皮",
             "睫",
             "眉",
             "眼线",
+            "眼線",
             "口线",
             "口線",
             "唇线",
+            "唇線",
             "jiemao",
             "meimao",
             "yanxian",
@@ -206,11 +228,13 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
             "口舌",
             "口腔",
             "口内",
+            "口內",
             "口中",
             "舌",
             "歯",
             "牙",
             "齿",
+            "齒",
             "kounei",
         )
     ) or re.match(r"^(she|chi|ya)\d*$", m):
@@ -255,31 +279,54 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
                 "翅膀",
                 "羽毛",
                 "蕾丝",
+                "蕾絲",
                 "镂空",
+                "鏤空",
                 "网纱",
+                "網紗",
                 "薄纱",
+                "薄紗",
                 "毛绒",
+                "毛絨",
                 "流苏",
+                "流蘇",
             )
         )
         or (("hair" in i or "bangs" in i) and "_hi" in i)
     ):
         return "cutout_cloth"
 
-    # 6. 脸部 / 鼻子（排除 颜饰/面饰，避免拉偏脸部法线椭球）
-    is_face_accessory = any(kw in m for kw in ("颜饰", "顔飾", "面饰"))
+    # 6. 脸部 / 鼻子（兼容简体“颜”、日文“顔”、繁体“顏”，排除 颜饰/面饰）
+    is_face_accessory = any(kw in m for kw in ("颜饰", "顔飾", "顏飾", "面饰", "面飾"))
     if not is_face_accessory and (
         any(
             kw in m
-            for kw in ("face", "kao", "nose", "颜", "顔", "脸", "面部", "鼻", "lian")
+            for kw in (
+                "face",
+                "kao",
+                "nose",
+                "颜",
+                "顔",
+                "顏",
+                "脸",
+                "臉",
+                "面部",
+                "鼻",
+                "lian",
+            )
         )
-        or ("face" in i and "emo" not in i and "cheek" not in i)
+        or (
+            any(kw in i for kw in ("face", "kao", "颜", "顔", "顏"))
+            and "emo" not in i
+            and "cheek" not in i
+            and "赤" not in i
+        )
     ):
         return "face"
 
     # 7. 身体纯皮肤
-    is_hand_skin = m.startswith("手") and not any(
-        ex in m for ex in ("套", "环", "链", "饰", "甲", "护", "2")
+    is_hand_skin = (m.startswith("手") or m.startswith("指")) and not any(
+        ex in m for ex in ("套", "环", "鏈", "链", "饰", "飾", "甲", "护", "護", "2")
     )
     is_skin_tex = any(kw in i for kw in ("肌", "skin", "hada", "jifu", "pifu"))
     if (
@@ -296,7 +343,9 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
                 "sink",
                 "肌",
                 "素体",
+                "素體",
                 "皮肤",
+                "皮膚",
                 "jifu",
                 "pifu",
             )
@@ -304,7 +353,7 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
     ):
         return "skin"
 
-    # 8. 头发 / 刘海（同时兼容 髪 / 髮 / 发，排除发饰/发卡/发带等配件）
+    # 8. 头发 / 刘海（同时兼容 髪 / 髮 / 发，排除发饰类）
     is_hair_accessory = any(
         kw in m
         for kw in (
@@ -313,13 +362,21 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
             "髮饰",
             "髮飾",
             "发卡",
+            "髮卡",
             "发夹",
+            "髮夾",
             "发带",
+            "髮帶",
             "发圈",
+            "髮圈",
             "发簪",
+            "髮簪",
             "发冠",
+            "髮冠",
             "发箍",
+            "髮箍",
             "发结",
+            "髮結",
         )
     )
     if not is_hair_accessory and any(
@@ -334,14 +391,22 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
             "髪",
             "髮",
             "头发",
+            "頭髮",
             "前发",
+            "前髮",
             "后发",
+            "後髮",
             "侧发",
+            "側髮",
             "刘海",
+            "劉海",
             "呆毛",
             "鬓",
+            "鬢",
             "马尾",
+            "馬尾",
             "辫",
+            "辮",
             "toufa",
             "liuhai",
             "发",
@@ -354,17 +419,23 @@ def classify_material_role(mat_name: str, img_name: str = "") -> str:
         kw in m
         for kw in (
             "金属",
+            "金屬",
             "metal",
             "武器",
             "weapon",
             "镜框",
+            "鏡框",
             "拉链",
+            "拉鏈",
             "铁",
+            "鐵",
             "钢",
+            "鋼",
             "铜",
+            "銅",
             "徽章",
         )
-    ) or any(kw in i for kw in ("金属", "metal", "weapon")):
+    ) or any(kw in i for kw in ("金属", "金屬", "metal", "weapon")):
         return "metal"
 
     return "cloth"
@@ -408,18 +479,25 @@ def classify_surface_for_normals(
         kw in m
         for kw in (
             "披风",
+            "披風",
             "娃娃",
             "鞋",
             "靴",
             "袜",
+            "襪",
             "链",
+            "鏈",
             "穗",
             "花",
             "辫",
+            "辮",
             "金属",
+            "金屬",
             "手",
             "头",
+            "頭",
             "饰",
+            "飾",
             "戒指",
             "袖",
         )
@@ -428,7 +506,7 @@ def classify_surface_for_normals(
 
     s = f"{m} {_clean_blender_suffix(img_name)}"
     if (
-        m in ("体", "体上", "体下", "体2", "身体")
+        m in ("体", "體", "体上", "体下", "体2", "身体", "身體")
         or any(
             kw in s
             for kw in (
@@ -438,8 +516,10 @@ def classify_surface_for_normals(
                 "体上",
                 "体下",
                 "连衣裙",
+                "連衣裙",
                 "上衣",
                 "下装",
+                "下裝",
             )
         )
         or _has_token(s, r"(up|down)\d*")

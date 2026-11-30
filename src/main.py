@@ -31,13 +31,11 @@ def _split_dir_config(val):
     if isinstance(val, (list, tuple, set)):
         items = [str(x).strip() for x in val if x and str(x).strip()]
     else:
-        # 兼容用 ; 传多个路径
         items = [x.strip() for x in str(val).split(";") if x.strip()]
     return items
 
 
 def discover_texture_dirs(config, blend_dir):
-    """自动搜集所有贴图目录（支持多目录并行存在 + 自动探测 tex/Texture2D/根目录/已引用路径）"""
     candidates = []
 
     for raw in _split_dir_config(config.get("texture_dirs")) + _split_dir_config(
@@ -46,7 +44,6 @@ def discover_texture_dirs(config, blend_dir):
         p = raw if os.path.isabs(raw) else os.path.abspath(os.path.join(blend_dir, raw))
         candidates.append(p)
 
-    # 自动扫描 blend_dir 及其下所有 tex* / Texture2D / textures 目录（不 break，全收）
     scan_roots = [blend_dir]
     for p in list(candidates):
         parent = os.path.dirname(p)
@@ -69,11 +66,9 @@ def discover_texture_dirs(config, blend_dir):
         except OSError:
             pass
 
-    # 把模型根目录也兜底加入（放最后，避免根目录下 toon bmp 抢优先级）
     if blend_dir and os.path.isdir(blend_dir):
         candidates.append(blend_dir)
 
-    # 再补充 Blender 当前工程里贴图实际指向的目录
     for img in bpy.data.images:
         fp = (img.filepath or "").replace("\\", "/")
         if not fp:
@@ -107,7 +102,6 @@ def resolve_config_paths(config):
 
     tex_dirs = discover_texture_dirs(config, blend_dir)
     config["texture_dirs"] = tex_dirs
-    # 兼容仍读取 texture_dir 的外部逻辑：指向主贴图目录（用于存放 vrm_temp_baked）
     config["texture_dir"] = tex_dirs[0] if tex_dirs else blend_dir
 
     meta = config.get("metadata", {})
@@ -136,7 +130,7 @@ def run(config):
     jp = config["jp_name"]
     en = config["en_name"]
     tex_dirs = config["texture_dirs"]
-    max_tex_size = int(config.get("max_tex_size", 1024))
+    max_tex_size = int(config.get("max_tex_size", 2048))
     max_bones = int(config.get("max_bones", 240))
     ground_to_zero = bool(config.get("ground_to_zero", True))
     fix_high_heel_rig = bool(config.get("fix_high_heel_rig", True))

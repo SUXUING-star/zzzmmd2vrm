@@ -5,7 +5,11 @@ import bpy
 import numpy as np
 
 from step0_mat_map import classify_material_role, extract_material_base_image
-from step4_bake_texture import get_alpha_policy, normalize_texture_dirs
+from step4_bake_texture import (
+    get_alpha_policy,
+    is_plus_overlay_material,
+    normalize_texture_dirs,
+)
 
 
 def load_baked_img(texture_dirs, filename, colorspace="sRGB"):
@@ -102,8 +106,31 @@ def get_shade_tint_tuple(shading_role):
     return (0.80, 0.78, 0.85)
 
 
+def is_cosmetic_blush_overlay(mat_name: str, img_name: str = "") -> bool:
+    s = f"{mat_name} {img_name}".lower()
+    return any(
+        kw in s
+        for kw in (
+            "颜赤",
+            "顔赤",
+            "顏赤",
+            "赤面",
+            "腮红",
+            "腮紅",
+            "红晕",
+            "紅暈",
+            "脸红",
+            "臉紅",
+            "cheek",
+            "blush",
+            "顔+",
+            "顏+",
+            "颜+",
+        )
+    )
+
+
 def sample_uv_diagnostics(target_names):
-    """采样重点材质在 UVMap 上的实际不透明像素 RGB 与 Alpha 均值"""
     for obj in bpy.data.objects:
         if obj.type != "MESH" or not obj.data or not obj.data.polygons:
             continue
@@ -163,9 +190,7 @@ def sample_uv_diagnostics(target_names):
 
 
 def run(texture_dir):
-    print(
-        ">>> [步骤 5] 绑定 VRM MToon 1.0 材质 (融合 umammd 亮部调色与 ZZZ 多目录贴图)..."
-    )
+    print(">>> [步骤 5] 绑定 VRM MToon 1.0 材质...")
     tex_dirs = normalize_texture_dirs(texture_dir)
 
     manifest = {}
@@ -210,18 +235,18 @@ def run(texture_dir):
         info = manifest.get(manifest_key) or manifest.get(orig_img_name, {})
         is_dead_spa = bool(info.get("is_dead_spa_overlay", False))
 
-        # 动态识别仅用于 MMD .spa 提亮的叠加层（如 髮+ 无 Base 贴图或复用 0% 透明底图，或漫反射为纯黑）
-        is_no_base_plus_spa = alpha_policy == "plus" and orig_img is None
+        is_plus = (alpha_policy == "plus") or is_plus_overlay_material(
+            mat.name, orig_img_name
+        )
+        is_no_base_plus_spa = is_plus and orig_img is None
         is_untextured_plus_spa = (
-            alpha_policy == "plus"
+            is_plus
             and orig_img is not None
             and not info.get("has_alpha", False)
             and mat_alpha >= 0.99
         )
         is_black_diffuse_plus = (
-            alpha_policy == "plus"
-            and max(diffuse_rgb) <= 0.05
-            and max(ambient_rgb) <= 0.05
+            is_plus and max(diffuse_rgb) <= 0.05 and max(ambient_rgb) <= 0.05
         )
         hide_overlay = (
             is_dead_spa
@@ -229,7 +254,20 @@ def run(texture_dir):
             or is_untextured_plus_spa
             or is_black_diffuse_plus
         )
-        eff_alpha = 0.0 if hide_overlay else mat_alpha
+
+        # 重点：MMD 中脸红/腮红贴片（如 顏+ / 颜赤.tga）材质 Alpha 常预设为 0，VRM 下强制设为 1.0
+        if (
+            not hide_overlay
+            and (
+                role == "fx_overlay"
+                or is_cosmetic_blush_overlay(mat.name, orig_img_name)
+            )
+            and info.get("has_alpha", False)
+            and mat_alpha <= 0.05
+        ):
+            eff_alpha = 1.0
+        else:
+            eff_alpha = 0.0 if hide_overlay else mat_alpha
 
         lit_fname = info.get("lit")
         if lit_fname:
@@ -249,7 +287,7 @@ def run(texture_dir):
                 lit_img = orig_img
             else:
                 print(
-                    f"   ⚠️ [空贴图拦截] 材质 [{mat.name}] 的原图 [{orig_img.name}] 无像素数据 (filepath={orig_img.filepath!r})，已回退纯色防止变黑！"
+                    f"   ⚠️ [空贴图拦截] 材质 [{mat.name}] 原图 [{orig_img.name}] 无像素数据，回退纯色！"
                 )
 
         emi_fname = info.get("emissive")
@@ -295,6 +333,7 @@ def run(texture_dir):
             or eff_alpha < 0.99
             or suggested_alpha == "BLEND"
             or (role == "fx_overlay" and info.get("has_alpha"))
+            or is_cosmetic_blush_overlay(mat.name, orig_img_name)
         ):
             gltf.alpha_mode = "BLEND"
         elif suggested_alpha == "MASK" or (
@@ -310,12 +349,13 @@ def run(texture_dir):
                 mat.surface_render_method = "DITHERED"
 
         mtoon = gltf.extensions.vrmc_materials_mtoon
-        # 紧贴表面的贴片(fx_overlay / plus)关闭深度写入；实心半透 3D 部件(如水晶鞋跟)开启深度写入防止透视消失
+        # 红晕与紧贴表面的贴片必须关闭 z_write
         if gltf.alpha_mode == "BLEND":
             mtoon.transparent_with_z_write = (
                 not hide_overlay
                 and role != "fx_overlay"
                 and alpha_policy != "plus"
+                and not is_cosmetic_blush_overlay(mat.name, orig_img_name)
                 and eff_alpha > 0.01
             )
         else:
@@ -328,7 +368,7 @@ def run(texture_dir):
             mtoon.shade_color_factor = tint
         else:
             ur, ug, ub = resolve_untextured_color(diffuse_rgb, ambient_rgb, role)
-            mtoon.shade_color_factor = (ur * tint[0], ug * tint[1], ub * tint[2])
+            mtoon.shade_color_factor = (ur * tint[0], ur * tint[1], ub * tint[2])
 
         if shading_role in ("face", "skin"):
             mtoon.shading_shift_factor = 0.12
@@ -359,7 +399,10 @@ def run(texture_dir):
             gltf.alpha_mode != "OPAQUE"
             or hide_overlay
             or "+" in mat.name
-            or any(k in mat.name for k in ("体", "鞋", "脚", "髮", "发"))
+            or any(
+                k in mat.name
+                for k in ("体", "體", "鞋", "脚", "腳", "髮", "发", "顏", "顔", "颜")
+            )
         ):
             print(
                 f"   🎨 [材质诊断] {mat.name} | img={orig_img_name or 'None'} | role={role}, policy={alpha_policy} | "
@@ -367,7 +410,10 @@ def run(texture_dir):
                 f"z_write={mtoon.transparent_with_z_write}, hide={hide_overlay}"
             )
 
-        if any(k in mat.name for k in ("手", "肌", "衣金属+", "鞋+")):
+        if any(
+            k in mat.name
+            for k in ("手", "肌", "衣金屬+", "衣金属+", "鞋+", "顏+", "顔+", "颜+")
+        ):
             uv_diag_targets.add(mat.name)
 
         converted += 1

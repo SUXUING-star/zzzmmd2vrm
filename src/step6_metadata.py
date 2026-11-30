@@ -17,8 +17,8 @@ TYPE_COUNT = {
 }
 
 
-def ensure_vrm_neutral_preset(vrm_path):
-    """在不改动任何二进制顶点/贴图/形态键缓冲区的前提下，确保 JSON 中显式包含 neutral 预设"""
+def postprocess_vrm_json_expressions_and_lookat(vrm_path):
+    """清理空 morphTargetBinds 的冗余空 preset 占位（或按需校验 lookAt 字段），保持二进制区零改动"""
     with open(vrm_path, "rb") as f:
         data = f.read()
 
@@ -47,17 +47,52 @@ def ensure_vrm_neutral_preset(vrm_path):
     if not isinstance(vrm_ext, dict):
         return
 
-    exprs = vrm_ext.setdefault("expressions", {})
-    preset = exprs.setdefault("preset", {})
-    if "neutral" in preset:
-        return
+    modified = False
 
-    preset["neutral"] = {
-        "isBinary": False,
-        "overrideBlink": "none",
-        "overrideLookAt": "none",
-        "overrideMouth": "none",
-    }
+    # 清除没有绑定任何 morph/material/texture 的空 preset（避免 neutral / 未使用的 look* 显示为空绑定）
+    exprs = vrm_ext.get("expressions", {})
+    preset = exprs.get("preset")
+    if isinstance(preset, dict):
+        empty_keys = [
+            k
+            for k, v in preset.items()
+            if isinstance(v, dict)
+            and not v.get("morphTargetBinds")
+            and not v.get("materialColorBinds")
+            and not v.get("textureTransformBinds")
+        ]
+        for k in empty_keys:
+            del preset[k]
+            modified = True
+
+    # 确保 VRMC_vrm.lookAt 完整存在
+    look_at = vrm_ext.get("lookAt")
+    if not isinstance(look_at, dict):
+        has_look_expr = isinstance(preset, dict) and any(
+            k in preset for k in ("lookUp", "lookDown", "lookLeft", "lookRight")
+        )
+        human_bones = vrm_ext.get("humanoid", {}).get("humanBones", {})
+        has_eye_bones = "leftEye" in human_bones and "rightEye" in human_bones
+        la_type = "bone" if (has_eye_bones or not has_look_expr) else "expression"
+        out_scale = 10.0 if la_type == "bone" else 1.0
+        vrm_ext["lookAt"] = {
+            "offsetFromHeadBone": [0.0, 0.06, 0.06],
+            "rangeMapHorizontalInner": {
+                "inputMaxValue": 90.0,
+                "outputScale": out_scale,
+            },
+            "rangeMapHorizontalOuter": {
+                "inputMaxValue": 90.0,
+                "outputScale": out_scale,
+            },
+            "rangeMapVerticalDown": {"inputMaxValue": 90.0, "outputScale": out_scale},
+            "rangeMapVerticalUp": {"inputMaxValue": 90.0, "outputScale": out_scale},
+            "type": la_type,
+        }
+        modified = True
+
+    if not modified:
+        return
 
     new_json = json.dumps(gltf, separators=(",", ":"), ensure_ascii=False).encode(
         "utf-8"
@@ -380,8 +415,18 @@ def inspect_exported_vrm(vrm_path):
         k: len(v.get("morphTargetBinds", [])) for k, v in preset_exprs.items()
     }
     print(
-        f"   😊 [VRM 导出表情验证] 全部已注册预设({len(bound_summary)}个): {bound_summary}"
+        f"   😊 [VRM 导出表情验证] 有效绑定预设({len(bound_summary)}个): {bound_summary}"
     )
+
+    human_bones = vrm_ext.get("humanoid", {}).get("humanBones", {})
+    look_at = vrm_ext.get("lookAt", {})
+    print(
+        f"   👀 [VRM 导出视线验证] lookAt.type={look_at.get('type')} | "
+        f"offsetFromHeadBone={look_at.get('offsetFromHeadBone')} | "
+        f"leftEye={human_bones.get('leftEye', {}).get('node')}, "
+        f"rightEye={human_bones.get('rightEye', {}).get('node')}"
+    )
+
     anim_cnt = len(gltf.get("animations", []))
     sb_ext = gltf.get("extensions", {}).get("VRMC_springBone", {})
     sb_springs = sb_ext.get("springs", [])
@@ -464,7 +509,7 @@ def run(config):
 
     res = bpy.ops.export_scene.vrm(**export_kwargs)
     if res == {"FINISHED"} and os.path.exists(out_vrm):
-        ensure_vrm_neutral_preset(out_vrm)
+        postprocess_vrm_json_expressions_and_lookat(out_vrm)
         if config.get("sparse_morphs", False):
             compact_vrm_morphs_sparse(out_vrm)
         size_mb = os.path.getsize(out_vrm) / (1024 * 1024)

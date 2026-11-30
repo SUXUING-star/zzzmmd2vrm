@@ -65,7 +65,7 @@ def get_head_bone_local_z(obj):
 def compute_welded_smooth_normals(
     orig_obj, poly_indices, smooth_passes=3, crease_deg=70.0
 ):
-    """在内存 bmesh 中按同材质焊接改模未合并裂缝，做纯法线空间平滑（不移动顶点，避免嘴角/背部挤压脏影）"""
+    """在内存 bmesh 中按同材质焊接未合并裂缝，做纯法线空间平滑（不移动几何顶点）"""
     orig_mesh = orig_obj.data
     target_slots = {orig_mesh.polygons[p].material_index for p in poly_indices}
     cos_limit = math.cos(math.radians(crease_deg))
@@ -107,7 +107,6 @@ def compute_welded_smooth_normals(
                 if is_tgt:
                     bm_vert_acc[v.index] += area_n
 
-        # 仅在同一目标材质槽内部焊接间距 <=0.15mm 且朝向一致的裂缝顶点
         by_slot = defaultdict(list)
         for v in bm.verts:
             s_set = bm_vert_slots.get(v.index)
@@ -157,7 +156,6 @@ def compute_welded_smooth_normals(
         bm.faces.ensure_lookup_table()
         bm.edges.ensure_lookup_table()
 
-        # 在焊接后的拓扑上重新计算面积加权顶点法线，并建立单环邻接图
         w_acc = defaultdict(Vector)
         w_slots = defaultdict(set)
         w_neighbors = defaultdict(set)
@@ -182,7 +180,6 @@ def compute_welded_smooth_normals(
             if acc.length_squared > 1e-12:
                 w_norm[v_idx] = acc.normalized()
 
-        # 纯法线空间拉普拉斯平滑（受角度保护，不移顶点，彻底抚平改模凹凸法线）
         for _ in range(smooth_passes):
             nxt = {}
             for v_idx, n_cur in w_norm.items():
@@ -208,7 +205,6 @@ def compute_welded_smooth_normals(
                     nxt[v_idx] = n_cur
             w_norm = nxt
 
-        # 计算原始坐标兜底法线
         slot_orig_list = defaultdict(list)
         for v_idx in group_verts:
             slot_orig_list[vert_slot[v_idx]].append(v_idx)
@@ -244,7 +240,6 @@ def compute_welded_smooth_normals(
                     merged.normalized() if merged.length_squared > 1e-12 else n_u
                 )
 
-        # 用焊接后 bmesh 坐标建 KDTree 映射回 orig_mesh 顶点
         slot_kd = {}
         slot_vecs = {}
         for s in target_slots:
@@ -347,7 +342,6 @@ def apply_face_ellipsoid_blend(orig_obj, face_vert_normals, blend=0.50):
 
 
 def heal_same_material_seam_normals(mesh, loop_normals, cos_thresh=0.6428):
-    """对同材质内部、间距 <=0.15mm 且几何折角 <50° 的未合并裂口顶点做一次法线平均，保留硬边同时消除改模碎影"""
     slot_verts = defaultdict(set)
     slot_loops_by_v = defaultdict(lambda: defaultdict(list))
     loops = mesh.loops
@@ -404,7 +398,6 @@ def heal_same_material_seam_normals(mesh, loop_normals, cos_thresh=0.6428):
 
 
 def inspect_and_fix_mesh_anomalies(mesh, loop_normals):
-    """修复全网格孤立反转循环法线（0<flip<35%）并检测同材质槽内部的重合面与硬平面异常"""
     loops = mesh.loops
     slot_polys = defaultdict(list)
     slot_vert_acc = defaultdict(lambda: defaultdict(Vector))
@@ -456,7 +449,6 @@ def inspect_and_fix_mesh_anomalies(mesh, loop_normals):
                     flipped_list.append((p_idx, l_idx))
 
         flip_ratio = len(flipped_list) / max(1, total_loops)
-        # 仅修复孤立反转循环法线（跳过 100% 反面的 目 / 裙内）
         if flipped_list and flip_ratio < 0.35:
             for p_idx, l_idx in flipped_list:
                 poly = mesh.polygons[p_idx]
@@ -596,7 +588,7 @@ def repair_skin_normals(obj):
 
 
 def separate_coplanar_material_overlays(obj, offset=0.00025):
-    """检测同一网格上完全重合的材质面，按叠加层数递增微推(+0.25mm, +0.5mm...)彻底消除 Z-fighting 与 EEVEE 光追自阴影变黑"""
+    """检测重合材质面（含 顏+/腮红 等小面数贴片），按层级微推彻底消除 Z-fighting"""
     mesh = obj.data
     if not mesh.polygons or len(mesh.materials) < 2:
         return
@@ -627,14 +619,23 @@ def separate_coplanar_material_overlays(obj, offset=0.00025):
     layer_count = defaultdict(int)
     for b_pos, s_b in enumerate(slots):
         c_b = slot_centers[s_b]
-        if len(c_b) < 20:
+        mat_b_name = mesh.materials[s_b].name.lower() if mesh.materials[s_b] else ""
+        is_small_overlay = (
+            "+" in mat_b_name
+            or "赤" in mat_b_name
+            or "cheek" in mat_b_name
+            or "blush" in mat_b_name
+        )
+        min_b = 2 if is_small_overlay else 20
+        if len(c_b) < min_b:
             continue
         for s_a in slots[:b_pos]:
             c_a = slot_centers[s_a]
-            if len(c_a) < 20:
+            if len(c_a) < 2:
                 continue
             overlap = len(c_a & c_b)
-            if overlap >= 20 and overlap >= 0.5 * min(len(c_a), len(c_b)):
+            min_overlap = max(2, int(0.6 * len(c_b))) if is_small_overlay else 20
+            if overlap >= min_overlap and overlap >= 0.4 * min(len(c_a), len(c_b)):
                 root_s = pushed_slots[s_a][0] if s_a in pushed_slots else s_a
                 layer_count[root_s] += 1
                 pushed_slots[s_b] = (root_s, layer_count[root_s])
@@ -753,7 +754,6 @@ def is_mmd_physics_or_garbage(obj):
 
 
 def clear_mmd_armature_constraints():
-    """解除 mmd_tools 生成的 _dummy_/_shadow_ 骨骼约束，防止步骤 0 依赖图刷新时刷屏循环依赖警告"""
     cleared = 0
     for arm in bpy.data.objects:
         if arm.type != "ARMATURE" or not arm.pose:
@@ -788,6 +788,11 @@ def run():
     for obj in list(bpy.data.objects):
         if obj.type != "MESH" or not obj.data:
             continue
+
+        # 清除 mmd_tools 生成的实心描边修改器（防止生成脏黑描边缝隙）
+        for mod in list(obj.modifiers):
+            if mod.type == "SOLIDIFY" and "mmd_edge" in mod.name.lower():
+                obj.modifiers.remove(mod)
 
         try:
             if not obj.data.has_custom_normals:
@@ -846,10 +851,32 @@ def run():
         obj_name_lower = obj.name.lower()
         is_clothing = any(
             kw in obj_name_lower
-            for kw in ["cloth", "wear", "dress", "costume", "jacket", "skirt"]
+            for kw in [
+                "cloth",
+                "wear",
+                "dress",
+                "costume",
+                "jacket",
+                "skirt",
+                "衣",
+                "裙",
+            ]
         )
         is_inner_skin = any(
-            kw in obj_name_lower for kw in ["skin", "inner", "naked", "kao", "face"]
+            kw in obj_name_lower
+            for kw in [
+                "skin",
+                "inner",
+                "naked",
+                "kao",
+                "face",
+                "肌",
+                "颜",
+                "顔",
+                "顏",
+                "脸",
+                "臉",
+            ]
         )
 
         if is_clothing and not is_inner_skin:
