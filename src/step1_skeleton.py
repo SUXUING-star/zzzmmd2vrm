@@ -355,26 +355,33 @@ def run(
 
         ensure_bust_tip_bones(armature_obj, final_rename_map)
 
-        collider_bones = set()
-        if SNAPSHOT_PROP in armature_obj:
-            try:
-                _snap = json.loads(armature_obj[SNAPSHOT_PROP])
-                for cols in _snap.get("collider_groups", {}).values():
-                    for c in cols:
-                        if c.get("bone"):
-                            collider_bones.add(
-                                final_rename_map.get(c["bone"], c["bone"])
-                            )
-            except Exception:
-                pass
-        if not collider_bones:
-            collider_bones = {
-                final_rename_map.get(n, n)
-                for n in get_snapshot_spring_roots_and_colliders(armature_obj)
-            }
-
+        vrm_collider_bones = {
+            "Root",
+            "Pelvis",
+            "Hips",
+            "Spine",
+            "Chest",
+            "UpperChest",
+            "Head",
+            "UpperLegL",
+            "UpperLegR",
+            "LowerLegL",
+            "LowerLegR",
+            "FootL",
+            "FootR",
+            "UpperArmL",
+            "UpperArmR",
+            "LowerArmL",
+            "LowerArmR",
+            "HandL",
+            "HandR",
+        }
+        spring_roots = {
+            final_rename_map.get(n, n)
+            for n in get_snapshot_spring_roots_and_colliders(armature_obj)
+        }
         protected_human_base = (
-            set(assigned.values()) | {"Root", "Pelvis"} | collider_bones
+            set(assigned.values()) | vrm_collider_bones | spring_roots
         )
 
         budget_cnt, budget_map, surviving_spring_bones = (
