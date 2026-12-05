@@ -503,6 +503,40 @@ def inspect_exported_vrm(vrm_path):
     print(f"   👗 [全部裙链导出校验({len(skirt_lines)}条)]:")
     for ln in skirt_lines[:10]:
         print(f"      - {ln}")
+        hair_lines = []
+        for s in sb_springs:
+            sname = s.get("name", "")
+            if any(k in sname.lower() for k in ("skirt", "裙")):
+                continue
+            c_idx = s.get("center")
+            c_name = (
+                nodes[c_idx].get("name", str(c_idx))
+                if isinstance(c_idx, int) and c_idx < len(nodes)
+                else "None"
+            )
+            js = s.get("joints", [])
+            ks = [round(j.get("stiffness", 0), 3) for j in js[:-1]]
+            ds = [round(j.get("dragForce", 0), 2) for j in js[:-1]]
+            gs = [round(j.get("gravityPower", 0), 3) for j in js[:-1]]
+            # 计算 GLB 里每段真实局部长度
+            lens = []
+            for idx_j in range(1, len(js)):
+                ni = js[idx_j].get("node")
+                t_vec = (
+                    nodes[ni].get("translation", [0, 0, 0])
+                    if isinstance(ni, int) and ni < len(nodes)
+                    else [0, 0, 0]
+                )
+                lens.append(
+                    round((t_vec[0] ** 2 + t_vec[1] ** 2 + t_vec[2] ** 2) ** 0.5, 3)
+                )
+            hair_lines.append(
+                f"{sname}(c={c_name}, j={len(js)}, len={lens}, k={ks}, d={ds}, g={gs}, cgs={len(s.get('colliderGroups', []))})"
+            )
+
+        print(f"   💇 [头发/其他链导出体检({len(hair_lines)}条)]:")
+        for ln in hair_lines[:10]:
+            print(f"      - {ln}")
 
 
 def run(config):
