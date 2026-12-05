@@ -1,96 +1,50 @@
-# main.py
+# --- main.py ---
+
+import importlib
 import os
+import sys
 
 import bpy
 
-import step0_clean
-import step1_skeleton
-import step2_shapekey
-import step3_bind_vrm
-import step4_bake_texture
-import step5_mtoon_materials
-import step6_metadata
-import step_vrma
 
-_TEX_DIR_EXACT = {
-    "tex",
-    "texture",
-    "textures",
-    "texture2d",
-    "img",
-    "images",
-    "map",
-    "maps",
-}
-_SKIP_DIRS = {"spa", "sph", "toon", "toons", "vrm_temp_baked", "__pycache__"}
-
-
-def _split_dir_config(val):
-    if not val:
-        return []
-    if isinstance(val, (list, tuple, set)):
-        items = [str(x).strip() for x in val if x and str(x).strip()]
-    else:
-        items = [x.strip() for x in str(val).split(";") if x.strip()]
-    return items
-
-
-def discover_texture_dirs(config, blend_dir):
-    candidates = []
-
-    for raw in _split_dir_config(config.get("texture_dirs")) + _split_dir_config(
-        config.get("texture_dir")
-    ):
-        p = raw if os.path.isabs(raw) else os.path.abspath(os.path.join(blend_dir, raw))
-        candidates.append(p)
-
-    scan_roots = [blend_dir]
-    for p in list(candidates):
-        parent = os.path.dirname(p)
-        if parent and os.path.isdir(parent):
-            scan_roots.append(parent)
-
-    for root in scan_roots:
-        if not root or not os.path.isdir(root):
-            continue
-        try:
-            for entry in sorted(os.listdir(root)):
-                low = entry.lower()
-                if low in _SKIP_DIRS:
-                    continue
-                full = os.path.join(root, entry)
-                if not os.path.isdir(full):
-                    continue
-                if low in _TEX_DIR_EXACT or low.startswith(("tex", "texture")):
-                    candidates.append(full)
-        except OSError:
-            pass
-
-    if blend_dir and os.path.isdir(blend_dir):
-        candidates.append(blend_dir)
-
-    for img in bpy.data.images:
-        fp = (img.filepath or "").replace("\\", "/")
-        if not fp:
-            continue
-        abs_fp = bpy.path.abspath(fp)
-        d = os.path.dirname(abs_fp)
-        if d and os.path.isdir(d) and os.path.basename(d).lower() not in _SKIP_DIRS:
-            candidates.append(d)
-
-    unique_dirs = []
-    seen = set()
-    for d in candidates:
-        norm = os.path.normcase(os.path.abspath(d))
-        if norm not in seen and os.path.isdir(d):
-            seen.add(norm)
-            unique_dirs.append(os.path.abspath(d))
-
-    return unique_dirs
+def _reload_pipeline_modules():
+    """强制清除 sys.modules 模块缓存，解决 Blender 环境下修改 .py 脚本不生效的结构性问题。"""
+    targets = [
+        "utils.spring_utils",
+        "utils.spring_solver",
+        "utils.skeleton_utils",
+        "utils.vrm_skirt_rig",
+        "utils.vrm_springbone_builder",
+        "step0_mat_map",
+        "step0_springbone",
+        "step0_clean",
+        "step1_bone_map",
+        "step1_skeleton",
+        "step2_shapekey",
+        "step3_bind_vrm",
+        "step4_bake_texture",
+        "step5_mtoon_materials",
+        "step_vrma",
+        "step6_metadata",
+    ]
+    for mod_name in targets:
+        if mod_name in sys.modules and sys.modules[mod_name] is not None:
+            try:
+                importlib.reload(sys.modules[mod_name])
+            except Exception:
+                sys.modules.pop(mod_name, None)
 
 
 def resolve_config_paths(config):
     blend_dir = bpy.path.abspath("//")
+
+    tex_dir = config.get("texture_dir")
+    if not tex_dir:
+        tex_dir = (
+            "TEX" if os.path.exists(os.path.join(blend_dir, "TEX")) else "Texture2D"
+        )
+    if not os.path.isabs(tex_dir):
+        config["texture_dir"] = os.path.abspath(os.path.join(blend_dir, tex_dir))
 
     models_dir = config.get("models_dir") or "."
     if not os.path.isabs(models_dir):
@@ -99,10 +53,6 @@ def resolve_config_paths(config):
     blenders_dir = config.get("blenders_dir") or "."
     if not os.path.isabs(blenders_dir):
         config["blenders_dir"] = os.path.abspath(os.path.join(blend_dir, blenders_dir))
-
-    tex_dirs = discover_texture_dirs(config, blend_dir)
-    config["texture_dirs"] = tex_dirs
-    config["texture_dir"] = tex_dirs[0] if tex_dirs else blend_dir
 
     meta = config.get("metadata", {})
     thumb = meta.get("thumbnail_path", "")
@@ -125,20 +75,32 @@ def resolve_config_paths(config):
 
 
 def run(config):
+    # 入口第一步：强制 reload 所有工具包与步骤模块
+    _reload_pipeline_modules()
+
+    import step0_clean
+    import step1_skeleton
+    import step2_shapekey
+    import step3_bind_vrm
+    import step4_bake_texture
+    import step5_mtoon_materials
+    import step6_metadata
+    import step_vrma
+
     config = resolve_config_paths(config)
 
     jp = config["jp_name"]
     en = config["en_name"]
-    tex_dirs = config["texture_dirs"]
-    max_tex_size = int(config.get("max_tex_size", 2048))
+    tex = config["texture_dir"]
+    max_tex_size = int(config.get("max_tex_size", 1024))
     max_bones = int(config.get("max_bones", 240))
     ground_to_zero = bool(config.get("ground_to_zero", True))
-    fix_high_heel_rig = bool(config.get("fix_high_heel_rig", True))
+    fix_high_heel_rig = bool(config.get("fix_high_heel_rig", False))
 
     print(f"\n>>> [zzzmmd2vrm] 开始处理模型: {jp} -> {en}")
     print(f"   [路径] VRM 导出目录: {config['models_dir']}")
     print(
-        f"   [路径] 贴图搜索路径({len(tex_dirs)}个): {tex_dirs} "
+        f"   [路径] 贴图绝对路径: {tex} "
         f"(max_tex_size={max_tex_size}, max_bones={max_bones}, ground_to_zero={ground_to_zero}, fix_high_heel_rig={fix_high_heel_rig})"
     )
 
@@ -148,11 +110,11 @@ def run(config):
         en,
         max_bones=max_bones,
         ground_to_zero=ground_to_zero,
-        fix_high_heel_rig=fix_high_heel_rig,
+        fix_high_heel_rig=True,
     )
     step2_shapekey.run()
     step3_bind_vrm.run()
-    step4_bake_texture.run(tex_dirs, max_tex_size=max_tex_size)
-    step5_mtoon_materials.run(tex_dirs)
+    step4_bake_texture.run(tex, max_tex_size=max_tex_size)
+    step5_mtoon_materials.run(tex)
     step_vrma.run(config)
     step6_metadata.run(config)
