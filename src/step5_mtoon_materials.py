@@ -1,3 +1,5 @@
+# --- step5_mtoon_materials.py ---
+
 import json
 import os
 
@@ -10,6 +12,62 @@ from step4_bake_texture import (
     is_plus_overlay_material,
     normalize_texture_dirs,
 )
+
+DOUBLE_SIDED_KEYWORDS = (
+    "skirt",
+    "dress",
+    "裙",
+    "スカート",
+    "裾",
+    "下摆",
+    "下擺",
+    "cape",
+    "cloak",
+    "マント",
+    "披风",
+    "披風",
+    "斗篷",
+    "ribbon",
+    "tie",
+    "リボン",
+    "飘带",
+    "飄帶",
+    "丝带",
+    "絲帶",
+    "带",
+    "帶",
+    "sleeve",
+    "袖",
+    "frill",
+    "フリル",
+    "荷叶边",
+    "蕾丝",
+    "レース",
+    "pant",
+    "pan",
+    "下着",
+    "パンツ",
+    "底裤",
+    "内裤",
+    "安全裤",
+    "裤",
+    "褲",
+    "cloth",
+    "衣",
+)
+
+
+def is_double_sided_material(
+    mat_name: str, role: str, is_orig_double_sided: bool
+) -> bool:
+    """强制对裙子、薄片布料、头发、睫毛等单层网格开启双面渲染，杜绝内侧隐形穿透"""
+    if is_orig_double_sided:
+        return True
+    if role in ("lash_brow", "fx_overlay", "cutout_cloth", "hair"):
+        return True
+
+    low = mat_name.lower()
+    return any(kw in low for kw in DOUBLE_SIDED_KEYWORDS)
 
 
 def load_baked_img(texture_dirs, filename, colorspace="sRGB"):
@@ -123,9 +181,6 @@ def is_cosmetic_blush_overlay(mat_name: str, img_name: str = "") -> bool:
             "臉紅",
             "cheek",
             "blush",
-            "顔+",
-            "顏+",
-            "颜+",
         )
     )
 
@@ -248,14 +303,17 @@ def run(texture_dir):
         is_black_diffuse_plus = (
             is_plus and max(diffuse_rgb) <= 0.05 and max(ambient_rgb) <= 0.05
         )
+
+        # 核心关键修复：绝区零/MMD 模型中，所有带有 "+" 结尾的 MMD SPA 阴影叠层（肌+、裤肌+、颜+、体+等）
+        # 在 VRM MToon 标准中全都会变成死黑污渍，必须 100% 隐藏，露出底层的原装皮肤！
         hide_overlay = (
-            is_dead_spa
+            is_plus
+            or is_dead_spa
             or is_no_base_plus_spa
             or is_untextured_plus_spa
             or is_black_diffuse_plus
         )
 
-        # 重点：MMD 中脸红/腮红贴片（如 顏+ / 颜赤.tga）材质 Alpha 常预设为 0，VRM 下强制设为 1.0
         if (
             not hide_overlay
             and (
@@ -306,9 +364,12 @@ def run(texture_dir):
         mat.use_nodes = True
         gltf = ext.mtoon1
         gltf.enabled = True
-        gltf.double_sided = (
-            True if role in ("lash_brow", "fx_overlay") else is_double_sided
-        )
+
+        # 裙子/布料双面渲染防护
+        final_double_sided = is_double_sided_material(mat.name, role, is_double_sided)
+        gltf.double_sided = final_double_sided
+        if hasattr(mat, "use_backface_culling"):
+            mat.use_backface_culling = not final_double_sided
 
         if lit_img:
             try:
@@ -349,7 +410,6 @@ def run(texture_dir):
                 mat.surface_render_method = "DITHERED"
 
         mtoon = gltf.extensions.vrmc_materials_mtoon
-        # 红晕与紧贴表面的贴片必须关闭 z_write
         if gltf.alpha_mode == "BLEND":
             mtoon.transparent_with_z_write = (
                 not hide_overlay
@@ -398,14 +458,27 @@ def run(texture_dir):
         if (
             gltf.alpha_mode != "OPAQUE"
             or hide_overlay
+            or final_double_sided
             or "+" in mat.name
             or any(
                 k in mat.name
-                for k in ("体", "體", "鞋", "脚", "腳", "髮", "发", "顏", "顔", "颜")
+                for k in (
+                    "体",
+                    "體",
+                    "鞋",
+                    "脚",
+                    "腳",
+                    "髮",
+                    "发",
+                    "顏",
+                    "顔",
+                    "颜",
+                    "裙",
+                )
             )
         ):
             print(
-                f"   🎨 [材质诊断] {mat.name} | img={orig_img_name or 'None'} | role={role}, policy={alpha_policy} | "
+                f"   🎨 [材质诊断] {mat.name} | img={orig_img_name or 'None'} | role={role}, double_sided={final_double_sided} | "
                 f"alpha_mode={gltf.alpha_mode}, eff_alpha={eff_alpha:.2f}, "
                 f"z_write={mtoon.transparent_with_z_write}, hide={hide_overlay}"
             )
