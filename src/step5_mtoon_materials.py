@@ -181,6 +181,9 @@ def is_cosmetic_blush_overlay(mat_name: str, img_name: str = "") -> bool:
             "臉紅",
             "cheek",
             "blush",
+            "顔+",
+            "顏+",
+            "颜+",
         )
     )
 
@@ -303,12 +306,8 @@ def run(texture_dir):
         is_black_diffuse_plus = (
             is_plus and max(diffuse_rgb) <= 0.05 and max(ambient_rgb) <= 0.05
         )
-
-        # 核心关键修复：绝区零/MMD 模型中，所有带有 "+" 结尾的 MMD SPA 阴影叠层（肌+、裤肌+、颜+、体+等）
-        # 在 VRM MToon 标准中全都会变成死黑污渍，必须 100% 隐藏，露出底层的原装皮肤！
         hide_overlay = (
-            is_plus
-            or is_dead_spa
+            is_dead_spa
             or is_no_base_plus_spa
             or is_untextured_plus_spa
             or is_black_diffuse_plus
@@ -365,7 +364,7 @@ def run(texture_dir):
         gltf = ext.mtoon1
         gltf.enabled = True
 
-        # 裙子/布料双面渲染防护
+        # 核心修复：强制对裙子、薄片面片开启双面渲染，同时关闭 Blender 视口的背面剔除
         final_double_sided = is_double_sided_material(mat.name, role, is_double_sided)
         gltf.double_sided = final_double_sided
         if hasattr(mat, "use_backface_culling"):

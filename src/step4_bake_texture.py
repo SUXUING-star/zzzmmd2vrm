@@ -1,3 +1,5 @@
+# --- step4_bake_texture.py ---
+
 import hashlib
 import json
 import os
@@ -253,15 +255,16 @@ def is_plus_overlay_material(mat_name: str, img_name: str = "") -> bool:
 def get_alpha_policy(role: str, mat_name: str = "", img_name: str = "") -> str:
     if role == "fx_overlay":
         return "fx"
-    if role in ("lash_brow", "cutout_cloth"):
+    # 关键修复：允许头发（hair）识别并导出透明 Alpha 通道
+    if role in ("lash_brow", "cutout_cloth", "hair"):
         return "alpha"
     if is_plus_overlay_material(mat_name, img_name):
         return "plus"
     return "opaque"
 
 
-def alpha_bleed_rgba(arr, passes=5, valid_alpha_thresh=16.0):
-    """将有效像素颜色外扩到透明/半透明边界中，避免缩放与 mipmap 采样产生黑边"""
+def alpha_bleed_rgba(arr, passes=8, valid_alpha_thresh=16.0):
+    """将有效像素颜色外扩到透明/半透明边界中，彻底消除发梢与边缘 Mipmap 黑色边缘弧"""
     alpha = arr[:, :, 3]
     valid = alpha >= valid_alpha_thresh
     if np.all(valid) or not np.any(valid):
@@ -293,7 +296,6 @@ def alpha_bleed_rgba(arr, passes=5, valid_alpha_thresh=16.0):
 
 
 def maybe_synthesize_black_bg_alpha(arr, role, is_plus=False):
-    """仅当贴图以大面积纯黑为背景时才扣除黑底"""
     if role != "fx_overlay" and not is_plus:
         return arr
     alpha = arr[:, :, 3]
@@ -321,7 +323,6 @@ def detect_alpha_mode(rgba_arr, role, mat_or_img_name, is_plus=False):
     non_opaque = alpha < 250
     has_non_opaque = bool(np.any(non_opaque))
 
-    # 重点：红晕/腮红/表情/眼影贴片只要存在透明像素，必须走 BLEND
     if role == "fx_overlay":
         if has_non_opaque or transparent_ratio >= 0.01:
             return True, "BLEND"
@@ -329,7 +330,6 @@ def detect_alpha_mode(rgba_arr, role, mat_or_img_name, is_plus=False):
 
     visible = alpha > 10
     semi = (alpha > 10) & (alpha < 245)
-    # 仅在非全透明像素内统计半透明过渡占比，防止大面积空白底稀释渐变判断
     semi_ratio = float(np.sum(semi)) / max(1, int(np.sum(visible)))
 
     if transparent_ratio >= 0.45 or (is_plus and transparent_ratio >= 0.05):
@@ -338,7 +338,8 @@ def detect_alpha_mode(rgba_arr, role, mat_or_img_name, is_plus=False):
     if is_plus:
         return False, "OPAQUE"
 
-    if role not in ("lash_brow", "cutout_cloth"):
+    # 关键修复：允许头发（hair）进入透明模式检测
+    if role not in ("lash_brow", "cutout_cloth", "hair"):
         return False, "OPAQUE"
 
     if "noalpha" in name_low and "alpha" not in name_low.replace("noalpha", ""):
@@ -353,7 +354,6 @@ def detect_alpha_mode(rgba_arr, role, mat_or_img_name, is_plus=False):
 
 
 def is_dead_spa_black_overlay(rgba_arr, role, combined_name, is_plus):
-    """检测仅用于 MMD .spa 提亮的全透明/纯黑叠层，防止往衣服上贴死黑面片"""
     if role in ("lash_brow", "eye", "mouth_inner", "fx_overlay"):
         return False
     low = combined_name.lower()
@@ -385,7 +385,6 @@ def resize_if_needed(pil_img, max_size):
     scale = max_size / float(max(w, h))
     new_w = max(1, int(round(w * scale)))
     new_h = max(1, int(round(h * scale)))
-    # 使用 BICUBIC 替代 LANCZOS，彻底消除 UV 缝合线明暗突变处的振铃黑边
     return pil_img.resize((new_w, new_h), Image.Resampling.BICUBIC)
 
 
@@ -454,15 +453,13 @@ def run(texture_dir, max_tex_size=2048):
                 arr_raw, role, combined_name, is_plus=is_plus
             )
 
-            # 核心：根据是否真具有 Alpha 通道，采用不同的外扩修复方案
             if np.any(arr_raw[:, :, 3] < 250):
                 if has_alpha:
-                    # 半透明贴图：柔和外扩 8 次，保护边缘轮廓
+                    # 针对含有 Alpha 透明发梢的贴图，做 8 次发色向外扩散，清除边缘黑线
                     arr_raw = alpha_bleed_rgba(
                         arr_raw, passes=8, valid_alpha_thresh=16.0
                     )
                 else:
-                    # 不透明贴图（如内衣/衣服/皮肤贴图）：仅从完全不透明有效像素外扩 24 次并重设 A=255，彻底消灭缝合黑边
                     opaque_thresh = (
                         235.0 if np.any(arr_raw[:, :, 3] >= 235.0) else 128.0
                     )

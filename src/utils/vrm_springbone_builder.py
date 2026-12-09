@@ -266,48 +266,104 @@ def build_vrm1_spring_bones(
                 j.gravity_dir = (0.0, 0.0, -1.0)
             total_joints += 1
 
-        target_tags = []
+        # -------------------------------------------------------------
+        # 1. 严格纠偏裙子链判定：只要骨骼名字里带 skirt/裙/裾 等，一律按裙子算
+        #    （防止误判进 sleeve 或 else，被强塞手臂和上胸碰撞体）
+        # -------------------------------------------------------------
+        chain_names_str = " ".join(j["bone"].lower() for j in v_joints)
+        is_real_skirt = is_skirt or any(
+            k in chain_names_str
+            for k in (
+                "skirt",
+                "裙",
+                "スカート",
+                "裾",
+                "dress",
+                "cape",
+                "マント",
+                "披风",
+                "apron",
+            )
+        )
+
         first_bone_name = v_joints[0]["bone"]
         root_bone = bones.get(first_bone_name)
 
-        if is_skirt:
-            is_left = False
-            is_right = False
-            b_name_low = first_bone_name.lower()
-            if any(k in b_name_low for k in ("_l", "left", "左")):
+        # 判断左/右侧别
+        is_left = any(k in chain_names_str for k in ("_l", "left", "左"))
+        is_right = any(k in chain_names_str for k in ("_r", "right", "右"))
+        if not is_left and not is_right and root_bone:
+            if root_bone.head_local.x > 0.02:
                 is_left = True
-            elif any(k in b_name_low for k in ("_r", "right", "右")):
+            elif root_bone.head_local.x < -0.02:
                 is_right = True
-            elif root_bone:
-                if root_bone.head_local.x > 0.02:
-                    is_left = True
-                elif root_bone.head_local.x < -0.02:
-                    is_right = True
 
+        target_tags = []
+
+        if is_real_skirt:
+            # 裙子/下摆：绝对严禁挂 UpperChest, Spine, Arms！只能分配腿部与臀部
             if is_left:
-                target_tags.append("UpperLegL")
-                target_tags.append("LowerLegL")
+                target_tags.extend(
+                    [t for t in ("UpperLegL", "LowerLegL") if t in spec_by_tag]
+                )
             elif is_right:
-                target_tags.append("UpperLegR")
-                target_tags.append("LowerLegR")
+                target_tags.extend(
+                    [t for t in ("UpperLegR", "LowerLegR") if t in spec_by_tag]
+                )
             else:
-                target_tags.append("UpperLegL")
-                target_tags.append("UpperLegR")
-
+                target_tags.extend(
+                    [t for t in ("UpperLegL", "UpperLegR") if t in spec_by_tag]
+                )
             if "Hips" in spec_by_tag:
                 target_tags.append("Hips")
 
         elif cat == "sleeve":
-            target_tags.extend(tags_by_region.get("arms", []))
-            target_tags.extend(tags_by_region.get("torso", []))
+            # 袖子：左袖只挂左臂，右袖只挂右臂，严禁跨臂交叉碰撞，不挂脊柱
+            if is_left:
+                target_tags.extend(
+                    [t for t in ("UpperArmL", "LowerArmL") if t in spec_by_tag]
+                )
+            elif is_right:
+                target_tags.extend(
+                    [t for t in ("UpperArmR", "LowerArmR") if t in spec_by_tag]
+                )
+            else:
+                target_tags.extend(tags_by_region.get("arms", []))
+
         elif cat in ("hair", "bangs"):
+            # 头发/刘海：只挂头部，后发可挂上胸
             target_tags.extend(tags_by_region.get("head", []))
-            if cat == "hair" and "UpperChest" in tags_by_region.get("torso", []):
+            if cat == "hair" and "UpperChest" in spec_by_tag:
                 target_tags.append("UpperChest")
+
         elif cat == "bust":
+            # 胸部：不挂身体碰撞体，防止初速度穿模爆弹
             pass
+
         else:
-            target_tags.extend(tags_by_region.get("torso", []))
+            # 其他挂饰：根据高度判定。胯部以下只挂腿/Hips，胯部以上只挂上胸/脊柱
+            root_z = root_bone.head_local.z if root_bone else 0.0
+            hips_z = bones["Hips"].head_local.z if "Hips" in bones else 0.0
+            if root_z < hips_z - 0.05:
+                if is_left:
+                    target_tags.extend(
+                        [t for t in ("UpperLegL", "LowerLegL") if t in spec_by_tag]
+                    )
+                elif is_right:
+                    target_tags.extend(
+                        [t for t in ("UpperLegR", "LowerLegR") if t in spec_by_tag]
+                    )
+                else:
+                    target_tags.extend(
+                        [t for t in ("UpperLegL", "UpperLegR") if t in spec_by_tag]
+                    )
+                if "Hips" in spec_by_tag:
+                    target_tags.append("Hips")
+            else:
+                if "UpperChest" in spec_by_tag:
+                    target_tags.append("UpperChest")
+                if "Spine" in spec_by_tag:
+                    target_tags.append("Spine")
 
         sp.collider_groups.clear()
         added_uuids = set()
