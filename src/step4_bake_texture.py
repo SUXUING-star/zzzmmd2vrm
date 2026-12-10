@@ -1,4 +1,4 @@
-# --- step4_bake_texture.py ---
+# --- START OF FILE step4_bake_texture.py ---
 
 import hashlib
 import json
@@ -9,7 +9,10 @@ import bpy
 import numpy as np
 from PIL import Image
 
-from step0_mat_map import classify_material_role, extract_material_base_image
+from step0_mat_map import (
+    classify_material_role,
+    inspect_mmd_material_wiring,
+)
 
 _SUPPORTED_EXTS = (
     ".png",
@@ -255,7 +258,6 @@ def is_plus_overlay_material(mat_name: str, img_name: str = "") -> bool:
 def get_alpha_policy(role: str, mat_name: str = "", img_name: str = "") -> str:
     if role == "fx_overlay":
         return "fx"
-    # 关键修复：允许头发（hair）识别并导出透明 Alpha 通道
     if role in ("lash_brow", "cutout_cloth", "hair"):
         return "alpha"
     if is_plus_overlay_material(mat_name, img_name):
@@ -263,8 +265,59 @@ def get_alpha_policy(role: str, mat_name: str = "", img_name: str = "") -> str:
     return "opaque"
 
 
+def sample_material_uv_pixels(mat_name, arr_rgba):
+    h, w, _ = arr_rgba.shape
+    if h <= 0 or w <= 0:
+        return 1.0, 1.0, 0.0, (1.0, 1.0, 1.0)
+
+    us, vs = [], []
+    for obj in bpy.data.objects:
+        if (
+            obj.type != "MESH"
+            or not obj.data
+            or not obj.data.polygons
+            or not obj.data.uv_layers
+        ):
+            continue
+        mesh = obj.data
+        slot_indices = {
+            idx for idx, m in enumerate(mesh.materials) if m and m.name == mat_name
+        }
+        if not slot_indices:
+            continue
+        uv_data = mesh.uv_layers.active.data
+        for poly in mesh.polygons:
+            if poly.material_index in slot_indices:
+                for l_idx in poly.loop_indices:
+                    u, v = uv_data[l_idx].uv
+                    us.append(u)
+                    vs.append(v)
+
+    if not us:
+        return 1.0, 1.0, 0.0, (1.0, 1.0, 1.0)
+
+    step = max(1, len(us) // 1024)
+    su = np.mod(np.array(us[::step], dtype=np.float32), 1.0)
+    sv = 1.0 - np.mod(np.array(vs[::step], dtype=np.float32), 1.0)
+    ix = np.clip((su * (w - 1)).astype(np.int32), 0, w - 1)
+    iy = np.clip((sv * (h - 1)).astype(np.int32), 0, h - 1)
+
+    px = arr_rgba[iy, ix]
+    a_vals = px[:, 3] / 255.0
+    min_a = float(np.min(a_vals))
+    mean_a = float(np.mean(a_vals))
+    semi_frac = float(np.mean((a_vals > 0.04) & (a_vals < 0.96)))
+
+    vis = a_vals >= 0.04
+    rgb_avg = (
+        tuple(float(x) for x in (px[vis, :3].mean(axis=0) / 255.0))
+        if np.any(vis)
+        else tuple(float(x) for x in (px[:, :3].mean(axis=0) / 255.0))
+    )
+    return min_a, mean_a, semi_frac, rgb_avg
+
+
 def alpha_bleed_rgba(arr, passes=8, valid_alpha_thresh=16.0):
-    """将有效像素颜色外扩到透明/半透明边界中，彻底消除发梢与边缘 Mipmap 黑色边缘弧"""
     alpha = arr[:, :, 3]
     valid = alpha >= valid_alpha_thresh
     if np.all(valid) or not np.any(valid):
@@ -295,8 +348,8 @@ def alpha_bleed_rgba(arr, passes=8, valid_alpha_thresh=16.0):
     return out
 
 
-def maybe_synthesize_black_bg_alpha(arr, role, is_plus=False):
-    if role != "fx_overlay" and not is_plus:
+def maybe_synthesize_black_bg_alpha(arr, role, is_additive=False):
+    if role != "fx_overlay" and not is_additive:
         return arr
     alpha = arr[:, :, 3]
     opaque_mask = alpha >= 20.0
@@ -306,51 +359,14 @@ def maybe_synthesize_black_bg_alpha(arr, role, is_plus=False):
     luma = np.max(arr[:, :, :3], axis=2)
     opaque_luma = luma[opaque_mask]
     opaque_black_ratio = float(np.mean(opaque_luma < 22.0))
-    thresh = 0.25 if role == "fx_overlay" else 0.45
+    thresh = 0.20 if role == "fx_overlay" else 0.40
 
-    if opaque_black_ratio >= thresh and float(np.max(opaque_luma)) > 55.0:
+    if opaque_black_ratio >= thresh and float(np.max(opaque_luma)) > 50.0:
         luma_alpha = np.clip((luma - 15.0) * (255.0 / 40.0), 0.0, 255.0)
         arr = arr.copy()
-        dark_zone = luma < 55.0
+        dark_zone = luma < 50.0
         arr[:, :, 3][dark_zone] = np.minimum(alpha[dark_zone], luma_alpha[dark_zone])
     return arr
-
-
-def detect_alpha_mode(rgba_arr, role, mat_or_img_name, is_plus=False):
-    name_low = mat_or_img_name.lower()
-    alpha = rgba_arr[:, :, 3]
-    transparent_ratio = float(np.mean(alpha < 20.0))
-    non_opaque = alpha < 250
-    has_non_opaque = bool(np.any(non_opaque))
-
-    if role == "fx_overlay":
-        if has_non_opaque or transparent_ratio >= 0.01:
-            return True, "BLEND"
-        return False, "OPAQUE"
-
-    visible = alpha > 10
-    semi = (alpha > 10) & (alpha < 245)
-    semi_ratio = float(np.sum(semi)) / max(1, int(np.sum(visible)))
-
-    if transparent_ratio >= 0.45 or (is_plus and transparent_ratio >= 0.05):
-        return True, ("BLEND" if semi_ratio > 0.15 else "MASK")
-
-    if is_plus:
-        return False, "OPAQUE"
-
-    # 关键修复：允许头发（hair）进入透明模式检测
-    if role not in ("lash_brow", "cutout_cloth", "hair"):
-        return False, "OPAQUE"
-
-    if "noalpha" in name_low and "alpha" not in name_low.replace("noalpha", ""):
-        return False, "OPAQUE"
-
-    if not has_non_opaque:
-        return False, "OPAQUE"
-
-    if semi_ratio > 0.30 and role != "lash_brow":
-        return True, "BLEND"
-    return True, "MASK"
 
 
 def is_dead_spa_black_overlay(rgba_arr, role, combined_name, is_plus):
@@ -373,7 +389,7 @@ def is_dead_spa_black_overlay(rgba_arr, role, combined_name, is_plus):
         return True
 
     opaque_luma = float(np.mean(np.max(rgba_arr[:, :, :3][opaque_mask], axis=1)))
-    return opaque_luma < 38.0
+    return opaque_luma < 25.0
 
 
 def resize_if_needed(pil_img, max_size):
@@ -391,7 +407,7 @@ def resize_if_needed(pil_img, max_size):
 def run(texture_dir, max_tex_size=2048):
     tex_dirs = normalize_texture_dirs(texture_dir)
     print(
-        f">>> [步骤 4] 优化贴图（搜索 {len(tex_dirs)} 个目录 | 全图上限 {max_tex_size}px + 不透明转JPEG）..."
+        f">>> [步骤 4] 按 MMD 节点接线 + 原生混合模式烘焙贴图（搜索 {len(tex_dirs)} 个目录 | 上限 {max_tex_size}px）..."
     )
     if not tex_dirs:
         return
@@ -401,146 +417,230 @@ def run(texture_dir, max_tex_size=2048):
     os.makedirs(temp_dir, exist_ok=True)
     tex_index = build_texture_index(tex_dirs)
 
-    image_jobs = {}
+    raw_pil_cache = {}
+    manifest = {}
+
     for mat in bpy.data.materials:
         if not mat or getattr(mat, "users", 0) == 0:
             continue
-        base_img = extract_material_base_image(mat)
+        if getattr(mat, "is_grease_pencil", False):
+            continue
+
+        wiring = inspect_mmd_material_wiring(mat)
+        base_img = wiring["base_img"]
+        alpha_img = wiring["alpha_img"]
+        emissive_src_img = wiring["emissive_img"]
         if not base_img:
             continue
+
         role = classify_material_role(mat.name, base_img.name)
-        alpha_policy = get_alpha_policy(role, mat.name, base_img.name)
-        job_key = f"{base_img.name}::{alpha_policy}"
-        if job_key not in image_jobs:
-            image_jobs[job_key] = (
-                base_img,
-                role,
-                alpha_policy,
-                f"{mat.name} {base_img.name}",
-            )
+        is_plus = is_plus_overlay_material(mat.name, base_img.name)
 
-    manifest = {}
-
-    for job_key, (img_obj, role, alpha_policy, combined_name) in image_jobs.items():
-        disk_path = resolve_disk_path(img_obj, tex_dirs, tex_index=tex_index)
-        try:
-            if (
-                not disk_path or not os.path.exists(disk_path)
-            ) and not img_obj.has_data:
+        if base_img.name not in raw_pil_cache:
+            dp = resolve_disk_path(base_img, tex_dirs, tex_index=tex_index)
+            if (not dp or not os.path.exists(dp)) and not base_img.has_data:
                 try:
-                    img_obj.reload()
+                    base_img.reload()
                 except Exception:
                     pass
-            pil_img = image_to_pil_rgba(img_obj, disk_path)
-            if pil_img is None:
-                print(
-                    f"   ⚠️ [贴图缺失] 无法加载 {job_key} (filepath={img_obj.filepath!r}, mat_hint={combined_name})"
-                )
-                continue
+            pil_b = image_to_pil_rgba(base_img, dp)
+            raw_pil_cache[base_img.name] = (pil_b, dp)
+        pil_base, disk_path = raw_pil_cache[base_img.name]
+        if pil_base is None:
+            continue
 
-            arr_raw = np.array(pil_img, dtype=np.float32)
-            raw_trans_pct = float(np.mean(arr_raw[:, :, 3] < 20.0)) * 100.0
-            raw_black_pct = (
-                float(np.mean(np.max(arr_raw[:, :, :3], axis=2) < 18.0)) * 100.0
-            )
+        arr_raw = np.array(pil_base, dtype=np.float32)
 
-            is_plus = alpha_policy == "plus"
-            arr_raw = maybe_synthesize_black_bg_alpha(arr_raw, role, is_plus=is_plus)
-            after_trans_pct = float(np.mean(arr_raw[:, :, 3] < 20.0)) * 100.0
-            dead_spa = is_dead_spa_black_overlay(arr_raw, role, combined_name, is_plus)
-
-            has_alpha, alpha_mode = detect_alpha_mode(
-                arr_raw, role, combined_name, is_plus=is_plus
-            )
-
-            if np.any(arr_raw[:, :, 3] < 250):
-                if has_alpha:
-                    # 针对含有 Alpha 透明发梢的贴图，做 8 次发色向外扩散，清除边缘黑线
-                    arr_raw = alpha_bleed_rgba(
-                        arr_raw, passes=8, valid_alpha_thresh=16.0
-                    )
+        if alpha_img is not None:
+            if alpha_img.name not in raw_pil_cache:
+                adp = resolve_disk_path(alpha_img, tex_dirs, tex_index=tex_index)
+                raw_pil_cache[alpha_img.name] = (image_to_pil_rgba(alpha_img, adp), adp)
+            pil_a, _ = raw_pil_cache[alpha_img.name]
+            if pil_a is not None:
+                if pil_a.size != pil_base.size:
+                    pil_a = pil_a.resize(pil_base.size, Image.Resampling.BICUBIC)
+                arr_a = np.array(pil_a, dtype=np.float32)
+                if np.all(arr_a[:, :, 3] >= 250):
+                    arr_raw[:, :, 3] = np.mean(arr_a[:, :, :3], axis=2)
                 else:
-                    opaque_thresh = (
-                        235.0 if np.any(arr_raw[:, :, 3] >= 235.0) else 128.0
+                    arr_raw[:, :, 3] = arr_a[:, :, 3]
+
+        uv_min_a, uv_mean_a, uv_semi_frac, uv_rgb = sample_material_uv_pixels(
+            mat.name, arr_raw
+        )
+
+        is_explicit_noalpha = (
+            "noalpha" in base_img.name.lower()
+            and "alpha" not in base_img.name.lower().replace("noalpha", "")
+        )
+        is_additive = wiring["uses_additive_shader"] or (
+            wiring["sphere_type"] == "2" and is_plus
+        )
+        arr_work = maybe_synthesize_black_bg_alpha(
+            arr_raw, role, is_additive=is_additive
+        )
+        if is_additive:
+            uv_min_a, uv_mean_a, uv_semi_frac, uv_rgb = sample_material_uv_pixels(
+                mat.name, arr_work
+            )
+
+        # 🔑 核心修复：不拿 uv_A < 0.95 去瞎猜，只信 Blender 原生材质混合模式 / 节点透明接线 / 独立遮罩图！
+        orig_blend = wiring["blend_method"] or ""
+        orig_surf = wiring["surface_method"] or ""
+        blender_wants_alpha = (
+            alpha_img is not None
+            or wiring["uses_transparent_bsdf"]
+            or orig_blend in ("BLEND", "CLIP", "HASHED")
+            or orig_surf == "BLENDED"
+            or wiring["alpha"] < 0.99
+            or role == "fx_overlay"
+            or role in ("lash_brow", "cutout_cloth")
+        )
+
+        uv_has_real_alpha = (uv_min_a < 0.95) and not is_explicit_noalpha
+        if alpha_img is not None or role == "fx_overlay":
+            has_alpha = (uv_min_a < 0.98) or (float(np.min(arr_work[:, :, 3])) < 245.0)
+        elif blender_wants_alpha and uv_has_real_alpha:
+            has_alpha = True
+        else:
+            has_alpha = False
+
+        if not has_alpha:
+            alpha_mode = "OPAQUE"
+        elif orig_blend == "CLIP" and uv_semi_frac < 0.15:
+            alpha_mode = "MASK"
+        elif (
+            role == "fx_overlay"
+            or orig_blend == "BLEND"
+            or orig_surf == "BLENDED"
+            or wiring["uses_transparent_bsdf"]
+            or uv_semi_frac > 0.08
+        ):
+            alpha_mode = "BLEND"
+        elif role == "lash_brow":
+            alpha_mode = "MASK"
+        else:
+            alpha_mode = "BLEND" if uv_semi_frac > 0.08 else "MASK"
+
+        dead_spa = is_dead_spa_black_overlay(
+            arr_work, role, f"{mat.name} {base_img.name}", is_plus
+        )
+
+        a_tag = alpha_img.name if alpha_img else "none"
+        job_key = f"{base_img.name}::{a_tag}::{alpha_mode}::{int(is_additive)}"
+
+        if job_key not in manifest:
+            try:
+                arr_proc = arr_work.copy()
+                if np.any(arr_proc[:, :, 3] < 250):
+                    if has_alpha:
+                        arr_proc = alpha_bleed_rgba(
+                            arr_proc, passes=8, valid_alpha_thresh=16.0
+                        )
+                    else:
+                        opaque_thresh = (
+                            235.0 if np.any(arr_proc[:, :, 3] >= 235.0) else 128.0
+                        )
+                        arr_proc = alpha_bleed_rgba(
+                            arr_proc, passes=24, valid_alpha_thresh=opaque_thresh
+                        )
+                        arr_proc[:, :, 3] = 255.0
+
+                pil_out = Image.fromarray(
+                    np.clip(arr_proc, 0, 255).astype(np.uint8), mode="RGBA"
+                )
+                pil_out = resize_if_needed(pil_out, max_tex_size)
+                arr_final = np.array(pil_out, dtype=np.float32)
+                if has_alpha:
+                    arr_final = alpha_bleed_rgba(
+                        arr_final, passes=4, valid_alpha_thresh=16.0
                     )
-                    arr_raw = alpha_bleed_rgba(
-                        arr_raw, passes=24, valid_alpha_thresh=opaque_thresh
+
+                short_hash = hashlib.md5(job_key.encode("utf-8")).hexdigest()[:6]
+                raw_base = os.path.basename(disk_path) if disk_path else base_img.name
+                safe_stem = re.sub(
+                    r"[^a-zA-Z0-9_\-]", "_", os.path.splitext(raw_base)[0]
+                )
+                key_prefix = f"zzz_{safe_stem}_{alpha_mode.lower()}_{short_hash}"
+
+                if has_alpha:
+                    lit_fname = f"{key_prefix}_lit.png"
+                    lit_path = os.path.join(temp_dir, lit_fname)
+                    Image.fromarray(
+                        np.clip(arr_final, 0, 255).astype(np.uint8), mode="RGBA"
+                    ).save(lit_path, format="PNG", optimize=True, compress_level=9)
+                else:
+                    lit_fname = f"{key_prefix}_lit.jpg"
+                    lit_path = os.path.join(temp_dir, lit_fname)
+                    Image.fromarray(
+                        np.clip(arr_final[:, :, :3], 0, 255).astype(np.uint8),
+                        mode="RGB",
+                    ).save(
+                        lit_path,
+                        format="JPEG",
+                        quality=92,
+                        subsampling=0,
+                        optimize=True,
                     )
-                    arr_raw[:, :, 3] = 255.0
-                pil_img = Image.fromarray(
-                    np.clip(arr_raw, 0, 255).astype(np.uint8), mode="RGBA"
+
+                emi_fname = None
+                if emissive_src_img is not None:
+                    edp = resolve_disk_path(
+                        emissive_src_img, tex_dirs, tex_index=tex_index
+                    )
+                    pil_e = image_to_pil_rgba(emissive_src_img, edp)
+                    if pil_e is not None:
+                        pil_e = resize_if_needed(pil_e.convert("RGB"), max_tex_size)
+                        emi_fname = f"{key_prefix}_emi.jpg"
+                        pil_e.save(
+                            os.path.join(temp_dir, emi_fname),
+                            format="JPEG",
+                            quality=88,
+                            subsampling=0,
+                            optimize=True,
+                        )
+                else:
+                    emi_disk = find_emissive_counterpart(
+                        disk_path, tex_dirs, tex_index=tex_index
+                    )
+                    if emi_disk and os.path.exists(emi_disk):
+                        emi_img = resize_if_needed(
+                            Image.open(emi_disk).convert("RGB"), max_tex_size
+                        )
+                        emi_fname = f"{key_prefix}_emi.jpg"
+                        emi_img.save(
+                            os.path.join(temp_dir, emi_fname),
+                            format="JPEG",
+                            quality=88,
+                            subsampling=0,
+                            optimize=True,
+                        )
+
+                manifest[job_key] = {
+                    "role": role,
+                    "lit": lit_fname,
+                    "emissive": emi_fname,
+                    "has_alpha": has_alpha,
+                    "alpha_mode": alpha_mode,
+                    "is_dead_spa_overlay": dead_spa,
+                }
+                size_kb = os.path.getsize(lit_path) // 1024
+                print(
+                    f"   ✅ [贴图烘焙] {raw_base} -> {lit_fname} ({size_kb} KB, alpha={alpha_mode})"
                 )
+            except Exception as e:
+                print(f"   ⚠️ 贴图 [{job_key}] 烘焙失败: {e}")
 
-            pil_img = resize_if_needed(pil_img, max_tex_size)
-            arr = np.array(pil_img, dtype=np.float32)
-            if has_alpha:
-                arr = alpha_bleed_rgba(arr, passes=4, valid_alpha_thresh=16.0)
-
-            short_hash = hashlib.md5(job_key.encode("utf-8")).hexdigest()[:6]
-            raw_base = os.path.basename(disk_path) if disk_path else img_obj.name
-            safe_stem = re.sub(r"[^a-zA-Z0-9_\-]", "_", os.path.splitext(raw_base)[0])
-            key_prefix = f"zzz_{safe_stem}_{alpha_policy}_{short_hash}"
-
-            if has_alpha:
-                lit_fname = f"{key_prefix}_lit.png"
-                lit_path = os.path.join(temp_dir, lit_fname)
-                Image.fromarray(
-                    np.clip(arr, 0, 255).astype(np.uint8), mode="RGBA"
-                ).save(lit_path, format="PNG", optimize=True, compress_level=9)
-            else:
-                lit_fname = f"{key_prefix}_lit.jpg"
-                lit_path = os.path.join(temp_dir, lit_fname)
-                Image.fromarray(
-                    np.clip(arr[:, :, :3], 0, 255).astype(np.uint8), mode="RGB"
-                ).save(
-                    lit_path, format="JPEG", quality=92, subsampling=0, optimize=True
-                )
-
-            emi_fname = None
-            emi_disk = find_emissive_counterpart(
-                disk_path, tex_dirs, tex_index=tex_index
-            )
-            if emi_disk and os.path.exists(emi_disk):
-                emi_img = resize_if_needed(
-                    Image.open(emi_disk).convert("RGB"), max_tex_size
-                )
-                emi_fname = f"{key_prefix}_emi.jpg"
-                emi_img.save(
-                    os.path.join(temp_dir, emi_fname),
-                    format="JPEG",
-                    quality=88,
-                    subsampling=0,
-                    optimize=True,
-                )
-
-            entry = {
-                "role": role,
-                "alpha_policy": alpha_policy,
-                "lit": lit_fname,
-                "emissive": emi_fname,
-                "has_alpha": has_alpha,
-                "alpha_mode": alpha_mode,
-                "is_dead_spa_overlay": dead_spa,
-            }
-            manifest[job_key] = entry
-            manifest.setdefault(img_obj.name, entry)
-
-            size_kb = os.path.getsize(lit_path) // 1024
-            spa_tag = " [纯黑SPA层->隐藏]" if dead_spa else ""
-            deduct_tag = (
-                f"->扣黑底后透明={after_trans_pct:.0f}%"
-                if after_trans_pct > raw_trans_pct + 1.0
-                else ""
-            )
-            print(
-                f"   ✅ [贴图压缩] {raw_base} ({alpha_policy}, 透明={raw_trans_pct:.0f}%{deduct_tag}, 纯黑={raw_black_pct:.0f}%) "
-                f"-> {lit_fname} ({size_kb} KB, role={role}, alpha={alpha_mode}){spa_tag}"
-            )
-        except Exception as e:
-            print(f"   ⚠️ 贴图 [{job_key}] 处理失败: {e}")
+        manifest[f"mat::{mat.name}"] = {
+            **manifest.get(job_key, {}),
+            "uv_min_a": round(uv_min_a, 3),
+            "uv_mean_a": round(uv_mean_a, 3),
+            "uv_semi": round(uv_semi_frac, 3),
+            "uv_rgb": [round(x, 2) for x in uv_rgb],
+        }
 
     manifest_path = os.path.join(temp_dir, "zzz_bake_manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-    print(f"✅ [步骤 4] 贴图优化完成！共处理 {len(image_jobs)} 份烘焙贴图。")
+    print(f"✅ [步骤 4] 按 MMD 真实节点与混合模式烘焙完成！")
