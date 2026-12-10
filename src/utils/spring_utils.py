@@ -5,6 +5,7 @@ import re
 import uuid
 
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
 
 SNAPSHOT_PROP = "ww_mmd_spring_snapshot"
@@ -356,6 +357,10 @@ def detect_model_forward_axis(bones):
 
 
 def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
+    # 🔑 优先检测整条链中是否包含真正的胸部骨骼（绕过 AuxBone / Parent 骨骼误判）
+    if any(is_bust_bone_name(b.name) for b in chain_bones):
+        return "bust"
+
     base = classify_spring_part(chain_bones[0].name)
     if base in ("bust", "sleeve", "strap_accessory"):
         return base
@@ -888,3 +893,54 @@ def probe_bone_collider_basis(col, armature_obj, bone_name, is_capsule, cache):
 
     cache[key] = (o0, basis_inv)
     return o0, basis_inv
+
+
+def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=True):
+    """只负责清空 Pose 偏移 + 冻结应用 Object Transform，接地统一交给 step1 后面的 ground_model_to_z0"""
+    if not armature_obj or armature_obj.type != "ARMATURE":
+        return 0.0
+
+    if armature_obj.mode != "OBJECT":
+        bpy.ops.object.mode_set(mode="OBJECT")
+
+    if bound_meshes is None:
+        bound_meshes = [
+            o
+            for o in bpy.data.objects
+            if o.type == "MESH"
+            and o.data
+            and (
+                o.parent == armature_obj
+                or any(
+                    m.type == "ARMATURE" and m.object == armature_obj
+                    for m in o.modifiers
+                )
+            )
+        ]
+
+    if armature_obj.pose:
+        for pb in armature_obj.pose.bones:
+            pb.location = (0.0, 0.0, 0.0)
+            pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+            pb.rotation_euler = (0.0, 0.0, 0.0)
+            pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+            pb.scale = (1.0, 1.0, 1.0)
+
+    target_objs = [armature_obj] + bound_meshes
+    for obj in target_objs:
+        obj.hide_viewport = False
+        obj.hide_select = False
+        obj.select_set(True)
+        if obj.type == "MESH" and obj.data and obj.data.users > 1:
+            obj.data = obj.data.copy()
+
+    bpy.context.view_layer.objects.active = armature_obj
+    try:
+        bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    except Exception:
+        pass
+
+    for obj in target_objs:
+        obj.select_set(False)
+
+    return 0.0

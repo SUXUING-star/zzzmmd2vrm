@@ -747,6 +747,11 @@ def is_mmd_physics_or_garbage(obj):
                 "mmd_rigid",
                 "mmd_joint",
                 "cs_rigid",
+                "影",
+                "影子",
+                "阴影",
+                "ground",
+                "floor",
             )
         ):
             return True

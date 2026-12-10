@@ -518,9 +518,11 @@ def decimate_spring_chains_budgeted(
             all_spring_bones.update(ch)
             part = sp_spec.get("part") or classify_spring_part(ch[0])
             span = (bones[ch[-1]].head_local - bones[ch[0]].head_local).length
-            # 前/侧裙摆只要 >=0.12m 就保 3 节（确保大腿中段存在碰撞关节！）
-            if part in ("front_skirt", "side_skirt", "sleeve"):
-                target_len = 4 if span >= 0.40 else (3 if span >= 0.12 else 2)
+
+            # 🔑 关键修复：裙子与手臂飘带如果总长 > 250mm，必须保留至少 3~4 节关节！
+            # 杜绝裁减成 450mm 单节硬木棍
+            if part in ("front_skirt", "side_skirt", "skirt", "sleeve"):
+                target_len = 4 if span >= 0.35 else (3 if span >= 0.15 else 2)
             else:
                 target_len = 4 if span >= 0.40 else (3 if span >= 0.18 else 2)
             chains_info.append(
@@ -556,6 +558,13 @@ def decimate_spring_chains_budgeted(
 
     def pop_best_interior(target_info):
         ch = target_info["chain"]
+        # 🔑 裙子与手臂飘带长链（>200mm）至少保留 3 节关节，不许再拆
+        if (
+            target_info["part"] in ("front_skirt", "side_skirt", "skirt", "sleeve")
+            and target_info["span"] > 0.20
+            and len(ch) <= 3
+        ):
+            return False
         best_i = 1
         best_score = float("inf")
         for i in range(1, len(ch) - 1):
@@ -708,22 +717,98 @@ def ground_model_to_z0(armature_obj, bound_meshes=None):
     if not bound_meshes:
         return 0.0
 
+    FOOT_VG_NAMES = {
+        "FootL",
+        "FootR",
+        "ToesL",
+        "ToesR",
+        "Foot_L",
+        "Foot_R",
+        "Toe_L",
+        "Toe_R",
+        "Ankle_L",
+        "Ankle_R",
+        "AnkleL",
+        "AnkleR",
+        "foot_l",
+        "foot_r",
+        "ball_l",
+        "ball_r",
+        "leftFoot",
+        "rightFoot",
+        "leftToes",
+        "rightToes",
+        "Bip001 L Foot",
+        "Bip001 R Foot",
+        "Bip001 L Toe0",
+        "Bip001 R Toe0",
+        "左足首",
+        "右足首",
+        "左足首D",
+        "右足首D",
+        "左つま先",
+        "右つま先",
+        "左つま先D",
+        "右つま先D",
+        "左足先",
+        "右足先",
+        "左足先D",
+        "右足先D",
+        "左足先EX",
+        "右足先EX",
+    }
+
+    bones = armature_obj.data.bones
+    foot_bone_zs = [
+        (armature_obj.matrix_world @ bones[n].head_local).z
+        for n in FOOT_VG_NAMES
+        if n in bones
+    ]
+    ref_foot_z = min(foot_bone_zs) if foot_bone_zs else None
+
     min_z = float("inf")
     for o in bound_meshes:
         n = len(o.data.vertices)
-        if n == 0:
+        if n == 0 or not o.vertex_groups:
             continue
+        foot_vg_indices = {
+            vg.index for vg in o.vertex_groups if vg.name in FOOT_VG_NAMES
+        }
+        if not foot_vg_indices:
+            continue
+
+        # 🔑 只提取真正绑在脚骨/脚趾上的顶点（权重 >= 0.35），100% 排除一切拖地披纱/飘带/道具
+        foot_vert_indices = []
+        for v in o.data.vertices:
+            w = sum(g.weight for g in v.groups if g.group in foot_vg_indices)
+            if w >= 0.35:
+                foot_vert_indices.append(v.index)
+
+        if not foot_vert_indices:
+            continue
+
         co = np.empty(n * 3, dtype=np.float32)
         o.data.vertices.foreach_get("co", co)
-        pts = co.reshape(-1, 3)
+        pts = co.reshape(-1, 3)[foot_vert_indices]
         mat = np.array(o.matrix_world, dtype=np.float32)
         z_vals = pts @ mat[2, :3] + mat[2, 3]
+
+        # 双保险：鞋底不可能低于脚踝骨 25cm 以下
+        if ref_foot_z is not None:
+            z_vals = z_vals[
+                (z_vals >= ref_foot_z - 0.25) & (z_vals <= ref_foot_z + 0.10)
+            ]
+            if len(z_vals) == 0:
+                continue
+
         m = float(np.min(z_vals))
         if m < min_z:
             min_z = m
 
+    # 找不到脚部权重顶点时，绝对不回退去扫全模型顶点，直接跳过防顶飞
     if min_z == float("inf"):
         return 0.0
+
     dz = -min_z
     if abs(dz) < 0.001:
         return 0.0
