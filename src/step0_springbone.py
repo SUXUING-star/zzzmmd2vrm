@@ -22,7 +22,6 @@ _classify_spring_part = classify_spring_part
 
 
 def _deduplicate_chains_by_hierarchy(pre_chains, armature_obj):
-    """基于 Armature 血缘树清洗嵌套子链与总父链，防止两根链控制同一段骨头"""
     bones = armature_obj.data.bones
     chain_roots = []
     for idx, cat, valid_bones in pre_chains:
@@ -57,7 +56,6 @@ def _deduplicate_chains_by_hierarchy(pre_chains, armature_obj):
 
 
 def _ensure_spring_tip_bones(armature_obj, pre_chains):
-    """为末端缺乏有效子骨的链补齐 AuxTip_ 节点"""
     bones = armature_obj.data.bones
     need_tip_bases = []
     seen = set()
@@ -136,7 +134,6 @@ def _ensure_spring_tip_bones(armature_obj, pre_chains):
 def build_vrm1_spring_bones(
     armature_obj, snapshot_data, rename_map=None, overwrite=True
 ):
-    """VRM 1.0 SpringBone 构建器（保留零长过滤、血缘去重、短骨降频避震，零碰撞体）"""
     ext = getattr(armature_obj.data, "vrm_addon_extension", None)
     if not ext or not hasattr(ext, "spring_bone1"):
         return 0, 0
@@ -155,7 +152,6 @@ def build_vrm1_spring_bones(
     if not springs_spec:
         return 0, 0
 
-    # 1. 整理快照链：过滤 <5mm 零长关节 & 校验血缘
     pre_chains = []
     for idx, sp_spec in enumerate(springs_spec):
         valid_bones = []
@@ -183,7 +179,6 @@ def build_vrm1_spring_bones(
 
     pre_chains = _deduplicate_chains_by_hierarchy(pre_chains, armature_obj)
 
-    # 2. 补全末端 AuxTip
     tip_map = _ensure_spring_tip_bones(armature_obj, pre_chains)
     bones = armature_obj.data.bones
     for _, _, v_bones in pre_chains:

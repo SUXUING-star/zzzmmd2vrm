@@ -138,6 +138,13 @@ _BUST_DECOR_EXCLUSIONS = (
     "gem",
     "skirt",
     "sleeve",
+    "調整",
+    "调整",
+    "制御",
+    "控制",
+    "adjust",
+    "ctrl",
+    "control",
 )
 
 
@@ -157,7 +164,6 @@ def is_bust_bone_name(bone_name: str) -> bool:
     if any(k in low for k in BUST_KEYWORDS):
         return True
     if "胸" in low:
-        # 如果是主干上骨骼 (如 UpperChest/Spine/上半身/胸部)，不作为胸部摇晃骨
         if low in (
             "胸部",
             "上半身",
@@ -357,7 +363,6 @@ def detect_model_forward_axis(bones):
 
 
 def classify_chain_part_spatial(chain_bones, bones, fwd_dir):
-    # 🔑 优先检测整条链中是否包含真正的胸部骨骼（绕过 AuxBone / Parent 骨骼误判）
     if any(is_bust_bone_name(b.name) for b in chain_bones):
         return "bust"
 
@@ -534,7 +539,6 @@ def measure_bone_mesh_sphere(
     min_radius=0.065,
     max_radius=0.110,
 ):
-    """测量骨骼网格顶点球体。对 Head 骨骼强制 X 轴对齐 Head.head_local.x，解决非对称网格导致的侧向偏心！"""
     bone = armature_obj.data.bones.get(bone_name)
     if not bone:
         return None
@@ -543,7 +547,6 @@ def measure_bone_mesh_sphere(
         armature_obj, (bone_name, *extra_bone_names), bound_meshes
     )
     if len(pts) >= 12:
-        # X 轴强制锁定在骨骼中心线 (x = bone.head_local.x)，彻底杜绝非对称网格导致的侧向偏心！
         x_sym = bone.head_local.x
         ys = [p.y for p in pts]
         zs = [p.z for p in pts]
@@ -686,9 +689,6 @@ def measure_bone_mesh_capsule_centered(
     if c_axis.length < 0.02:
         c_top = p_a_raw
         c_bot = p_b_raw
-        c_axis = c_bot - c_top
-    c_len = c_axis.length
-    c_u = c_axis / c_len
 
     t_top_on_bone = (c_top - p_a_raw).dot(axis_u) / seg_len
     t_bot_on_bone = (c_bot - p_a_raw).dot(axis_u) / seg_len
@@ -745,8 +745,36 @@ def collect_linear_chains(roots, physics_bones):
     chains = []
 
     def walk(b, current_chain):
+        is_b_bust = is_bust_bone_name(b.name)
+        all_phys_children = [ch for ch in b.children if ch.name in physics_bones]
+
+        # 胸骨只延续胸骨子骨，挂在胸上的非胸飘带/饰品独立拆链
+        if is_b_bust:
+            phys_children = [
+                ch for ch in all_phys_children if is_bust_bone_name(ch.name)
+            ]
+            detached_children = [
+                ch for ch in all_phys_children if not is_bust_bone_name(ch.name)
+            ]
+        else:
+            phys_children = all_phys_children
+            detached_children = []
+
+        # 胸部总父骨（下面分出 >=2 条胸骨子链）跳过自身，保证左右胸对称独立成链
+        bust_child_cnt = sum(
+            1 for ch in all_phys_children if is_bust_bone_name(ch.name)
+        )
+        if not current_chain and bust_child_cnt >= 2:
+            for ch in phys_children:
+                walk(ch, [])
+            for dch in detached_children:
+                walk(dch, [])
+            return
+
         current_chain.append(b)
-        phys_children = [ch for ch in b.children if ch.name in physics_bones]
+        for dch in detached_children:
+            walk(dch, [])
+
         if len(phys_children) == 1:
             walk(phys_children[0], current_chain)
         elif len(phys_children) > 1:
@@ -896,7 +924,6 @@ def probe_bone_collider_basis(col, armature_obj, bone_name, is_capsule, cache):
 
 
 def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=True):
-    """只负责清空 Pose 偏移 + 冻结应用 Object Transform，接地统一交给 step1 后面的 ground_model_to_z0"""
     if not armature_obj or armature_obj.type != "ARMATURE":
         return 0.0
 
@@ -943,4 +970,119 @@ def reset_rest_pose_and_ground(armature_obj, bound_meshes=None, ground_to_zero=T
     for obj in target_objs:
         obj.select_set(False)
 
-    return 0.0
+    if not ground_to_zero or not bound_meshes:
+        print(
+            "   👟 [Rest Pose 重置] 已应用 Transform，保持原始坐标不进行 Z 轴抬升/下沉。"
+        )
+        return 0.0
+
+    bones = armature_obj.data.bones
+    foot_nodes = []
+    foot_cands = (
+        "FootL",
+        "FootR",
+        "Foot_L",
+        "Foot_R",
+        "foot_l",
+        "foot_r",
+        "左足首",
+        "右足首",
+        "左足",
+        "右足",
+        "AnkleL",
+        "AnkleR",
+        "ankle_l",
+        "ankle_r",
+        "Bip001 L Foot",
+        "Bip001 R Foot",
+    )
+    for fname in foot_cands:
+        b = bones.get(fname)
+        if b:
+            head_w = armature_obj.matrix_world @ b.head_local
+            foot_nodes.append(head_w)
+
+    arm_inv = armature_obj.matrix_world.inverted()
+    candidate_zs = []
+
+    for m in bound_meshes:
+        m_name_low = m.name.lower()
+        if any(k in m_name_low for k in ("shadow", "影", "dummy", "ground", "floor")):
+            continue
+
+        n = len(m.data.vertices)
+        if n == 0:
+            continue
+        co = np.empty(n * 3, dtype=np.float32)
+        m.data.vertices.foreach_get("co", co)
+        pts = co.reshape(-1, 3)
+
+        mat_arm = np.array(arm_inv @ m.matrix_world, dtype=np.float32)
+        pts_arm = pts @ mat_arm[:3, :3].T + mat_arm[:3, 3]
+
+        if foot_nodes:
+            shoe_mask = np.zeros(n, dtype=bool)
+            for f_pos in foot_nodes:
+                dx = pts_arm[:, 0] - f_pos.x
+                dy = pts_arm[:, 1] - f_pos.y
+                dz_f = pts_arm[:, 2] - f_pos.z
+                near_foot = (
+                    (dx * dx + dy * dy <= 0.15 * 0.15)
+                    & (dz_f >= -0.20)
+                    & (dz_f <= 0.05)
+                )
+                shoe_mask |= near_foot
+
+            shoe_zs = pts_arm[shoe_mask, 2]
+            if len(shoe_zs) > 0:
+                candidate_zs.append(float(np.min(shoe_zs)))
+        else:
+            candidate_zs.append(float(np.min(pts_arm[:, 2])))
+
+    if not candidate_zs:
+        return 0.0
+
+    shoe_min_z = min(candidate_zs)
+    dz = -shoe_min_z
+
+    if abs(dz) < 0.002:
+        print("   👟 [精准接地] 真实鞋底已完美踩在 Z=0.0 地面，无视背部披纱。")
+        return 0.0
+
+    world_shift = Vector((0.0, 0.0, dz))
+
+    arm_shift = armature_obj.matrix_world.inverted().to_3x3() @ world_shift
+    bpy.context.view_layer.objects.active = armature_obj
+    bpy.ops.object.mode_set(mode="EDIT")
+    for eb in armature_obj.data.edit_bones:
+        eb.head += arm_shift
+        eb.tail += arm_shift
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    for m in bound_meshes:
+        n = len(m.data.vertices)
+        if n == 0:
+            continue
+        local_shift = m.matrix_world.inverted().to_3x3() @ world_shift
+        shift_arr = np.array(
+            [local_shift.x, local_shift.y, local_shift.z], dtype=np.float32
+        )
+
+        co = np.empty(n * 3, dtype=np.float32)
+        m.data.vertices.foreach_get("co", co)
+        co.reshape(-1, 3)[:] += shift_arr
+        m.data.vertices.foreach_set("co", co)
+
+        if m.data.shape_keys:
+            for kb in m.data.shape_keys.key_blocks:
+                k_co = np.empty(n * 3, dtype=np.float32)
+                kb.data.foreach_get("co", k_co)
+                k_co.reshape(-1, 3)[:] += shift_arr
+                kb.data.foreach_set("co", k_co)
+
+        m.data.update()
+
+    print(
+        f"   👟 [精准鞋底接地] 已过滤背后拖地披纱，将真实鞋底最低点 ({shoe_min_z:+.4f}m) 精准对齐 Z=0.0"
+    )
+    return dz
